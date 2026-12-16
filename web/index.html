@@ -4,14 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0a0e15">
-<meta name="description" content="Change one traffic signal. Compare two synchronised cities and inspect the experiments behind the decision.">
-<title>Butterfly City &middot; Traffic simulation</title>
+<meta name="description" content="Follow an agent testing 336 traffic worlds on Modal, then compare the effect of one signal change in two synchronised cities.">
+<title>Butterfly City &middot; One signal, 336 worlds</title>
 <link rel="icon" href="./butterfly.svg">
 <link rel="preload" href="./fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="./style.css">
 <script type="module" src="./app.js"></script>
 </head>
 <body>
+<a id="skip" href="#activity">Skip to agent activity</a>
 <header>
   <div class="wrap mast">
     <h1><img src="./butterfly.svg" width="38" height="36" alt="">Butterfly <span>City</span></h1>
@@ -80,12 +81,30 @@
         </div>
       </div>
     </section>
-    <aside class="panel">
-      <div class="section-title"><h2 id="activity"></h2><span id="status" role="status"></span></div>
-      <div id="stats"></div>
-      <div id="feed"></div>
+    <aside class="panel" aria-labelledby="activity">
+      <div class="section-title">
+        <h2 id="activity" tabindex="-1"></h2>
+        <span id="source"></span>
+        <span id="status" role="status"></span>
+      </div>
+      <div id="execution">
+        <div id="stats">
+          <div><strong id="done">0</strong><span id="world-label"></span></div>
+          <div><strong id="workers">0</strong><span id="worker-label"></span></div>
+          <div><strong id="elapsed"></strong><span id="elapsed-label"></span></div>
+        </div>
+        <div id="batch" hidden>
+          <label for="jobs"><span id="phase" role="status"></span><span id="completed"></span></label>
+          <progress id="jobs"></progress>
+          <p id="latest"></p>
+        </div>
+      </div>
+      <ol id="feed"></ol>
       <div id="result"></div>
-      <button id="evidence" disabled></button>
+      <div class="actions">
+        <button id="trace" disabled></button>
+        <button id="evidence" disabled></button>
+      </div>
     </aside>
   </div>
   <footer>
@@ -94,8 +113,8 @@
     <button id="replay"></button>
   </footer>
 </main>
-<dialog id="dialog" aria-labelledby="title">
-  <div class="section-title"><h2 id="title">Experiment details</h2><button id="close" class="icon-btn" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="./icons.svg#close"/></svg></button></div>
+<dialog id="dialog" aria-labelledby="title" closedby="any">
+  <div class="section-title"><h2 id="title">Experiment details</h2><button id="close" class="icon-btn" aria-label="Close" autofocus><svg class="icon" aria-hidden="true"><use href="./icons.svg#close"/></svg></button></div>
   <div id="content"></div>
 </dialog>
 <noscript>Enable JavaScript to explore the two simulations.</noscript>

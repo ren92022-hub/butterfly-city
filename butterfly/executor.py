@@ -1,6 +1,7 @@
 """Run the same simulation locally, in a temporary Modal app, or on a deployment."""
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -15,7 +16,7 @@ image = modal.Image.debian_slim(python_version="3.12").add_local_python_source("
 
 
 def _job(job):
-    t0 = time.time()
+    t0 = time.monotonic()
     res = simulate(job.get("scenario"), plan=job.get("plan"), seed=job.get("seed", 0),
                    return_frames=job.get("frames", False),
                    with_incident=job.get("with_incident", True))
@@ -23,7 +24,7 @@ def _job(job):
         res.pop("series", None)
     res["job_id"] = job.get("job_id")
     res["container"] = os.environ.get("MODAL_TASK_ID", f"local-{os.getpid()}")
-    res["sim_seconds"] = round(time.time() - t0, 3)
+    res["sim_seconds"] = round(time.monotonic() - t0, 3)
     return res
 
 
@@ -42,6 +43,18 @@ class ModalExecutor:
 
     def run(self, jobs):
         yield from self.fn.map(jobs, order_outputs=False)
+
+    async def observe(self, emit):
+        """Poll the function independently of the map iterator, including during cold starts."""
+        while True:
+            try:
+                stats = await self.fn.get_current_stats.aio()
+            except Exception:
+                # Live telemetry is optional; never fail or retry a paid batch because of it.
+                return
+            emit({"type": "capacity", "runners": stats.num_total_runners,
+                  "running": getattr(stats, "num_running_inputs", None)})
+            await asyncio.sleep(1)
 
 
 class LocalExecutor:

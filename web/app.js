@@ -1,25 +1,15 @@
 import {CityView, nameOf} from './city.js';
 import {chartPosition, clock, drawChart, series} from './chart.js';
+import {$, icon, esc, fmt, change, percent, zh, t, switchLanguage, engineName, direction, setting,
+  adjustment, shortPlan, dashboard} from './labels.js';
+import {activity, searchReplay, measurements, benchmark, jobLabel} from './activity.js';
 
-const $ = id => document.getElementById(id);
-const icon = id => `<svg class="icon" aria-hidden="true"><use href="./icons.svg#${id}"/></svg>`;
-const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
-const fmt = x => Number(x).toFixed(1);
-const change = (a, b) => a ? 100 * (b - a) / a : 0;
-const percent = v => `${v > 0 ? '+' : ''}${v.toFixed(v && Math.abs(v) < .05 ? 2 : 1)}%`;
-let zh = false;
-try { zh = localStorage.getItem('butterfly-language') === 'zh'; } catch { /* Embedded preview. */ }
-const t = (en, cn) => zh ? cn : en;
 const questions = () => [
   t('What is the smallest signal change that can clear this traffic jam?', '只改一盏红绿灯，怎样用最小的代价缓解全城拥堵？'),
   t('What if we give east-west traffic 7s more green at F6?', '如果 F6 路口东西向绿灯延长 7 秒，结果会怎样？'),
   t('Can we clear the jam with a change of at most 5 seconds?', '最多只调整 5 秒，能解决拥堵吗？'),
   t('Find the lowest delay using only signal offsets.', '只调整相位偏移量，怎样达到最低延误？'),
 ];
-const engineName = mode => mode === 'modal' ? 'Modal' : t('Local CPU', '本地 CPU');
-const direction = delta => delta < 0 ? t('east-west', '东西向') : t('north-south', '南北向');
-const setting = kind => kind === 'offset' ? t('offset', '偏移') : t('cycle', '周期');
-const adjustment = a => a.type === 'green_shift' ? `+${Math.abs(a.delta)}s` : `${a.delta > 0 ? '+' : ''}${a.delta}s`;
 const describe = a => !a ? t('Keep the current signals.', '保持信号灯原配时。') :
   a.type === 'green_shift'
     ? t(`Extend ${direction(a.delta)} green at <b>${nameOf(a.node)}</b> by <b>${Math.abs(a.delta)} ${Math.abs(a.delta) === 1 ? 'second' : 'seconds'}</b>.`,
@@ -28,9 +18,10 @@ const describe = a => !a ? t('Keep the current signals.', '保持信号灯原配
         `将 <b>${nameOf(a.node)}</b> 路口的${setting(a.type)}调整 <b>${adjustment(a)}</b>。`);
 
 let config, executor, planner, saved, trial, run, controller, view, staticMode = false;
+let incidentNode, clearAfter = null;
 let now = 2650, playing = !matchMedia('(prefers-reduced-motion: reduce)').matches;
 let chartTime, curves = [], lastPaint = 0, dirty = true;
-const empty = () => ({rounds: [], notes: [], worlds: 0, containers: 0, recorded: false});
+const empty = () => ({rounds: [], notes: [], jobs: [], worlds: 0, containers: 0, recorded: false});
 
 function button(id, symbol, title) {
   $(id).innerHTML = icon(symbol);
@@ -47,8 +38,9 @@ function controls() {
   button('suggest', 'down', t('Example questions', '示例问题'));
   $('suggest').insertAdjacentHTML('afterbegin', `<span>${t('Examples', '示例问题')}</span>`);
   $('engine').innerHTML = staticMode ? icon('play') + t('Replay only', '仅回放') :
-    icon(executor === 'modal' ? 'cloud' : 'cpu') + engineName(executor) + icon('down');
-  $('engine').title = t('Configure Modal and the planner', '配置 Modal 和规划器');
+    icon(executor === 'modal' ? 'cloud' : 'cpu') + `<span>${t('Next:', '下次：')}</span>` +
+    engineName(executor) + (incidentNode || clearAfter ? ` · ${nameOf(incidentNode ?? saved[0].scenario.incident.node)}` : '') + icon('down');
+  $('engine').title = t('Set the next backend, planner and incident', '配置下次计算环境、规划器和事故');
   $('about').innerHTML = icon('info') + `<span>${t('How it works', '运行原理')}</span>`;
   $('about').ariaLabel = t('How it works', '运行原理');
   $('language').textContent = zh ? 'EN' : '中文';
@@ -56,19 +48,21 @@ function controls() {
   $('question-label').textContent = t('Agent question', '向智能体提问');
   $('q').placeholder = t('Ask about a signal, timing limit or goal...', '输入路口、秒数限制或优化目标…');
   $('go').innerHTML = controller ? t('Stop', '停止') + icon('close') :
-    (staticMode ? t('Play demo', '演示') : executor === 'modal' ? t('Run on Modal', '在 Modal 运行') :
+    (staticMode ? t('Play search', '回放搜索') : executor === 'modal' ? t('Run on Modal', '在 Modal 运行') :
       t('Run agent', '运行智能体')) + icon('right');
   for (const id of ['suggest', 'engine', 'replay', 'trial', 'q']) $(id).disabled = Boolean(controller);
   $('q').readOnly = staticMode;
   $('examples').innerHTML = questions().slice(0, staticMode ? 2 : undefined).map(q => `<button type="button">${q}</button>`).join('');
   $('sync').innerHTML = icon('link') + t('Synced', '同步');
-  $('replay').hidden = staticMode;
   $('replay').innerHTML = icon('play') + t('Watch 50s demo', '播放 50 秒演示');
   $('trial').innerHTML = icon('reset') + (run.recorded && run.final?.reason !== 'trial' ?
     t('Compare +7s', '对比 +7 秒') : t('Agent replay', '智能体回放'));
   $('legend').innerHTML = `<span>${t('Original', '原始')}</span><span>${t('Intervention', '干预')}</span>`;
-  $('evidence').innerHTML = t('View experiment', '查看实验详情') + icon('up');
-  $('activity').innerHTML = icon('spark') + t('Agent activity', '智能体进程');
+  $('trace').innerHTML = icon('play') + t('Replay search', '回放搜索');
+  $('evidence').innerHTML = t('Run details', '实验详情') + icon('up');
+  $('activity').innerHTML = icon('spark') + t('Agent activity', '智能体决策');
+  $('skip').textContent = t('Skip to agent activity', '跳转至智能体决策');
+  document.querySelector('.simulation').ariaLabel = t('Synchronised simulation', '同步双城模拟');
   $('map-key').innerHTML = `<span>${t('Free flow', '畅通')}</span><span>${t('Slow', '缓行')}</span><span>${t('Jammed', '拥堵')}</span>
     <button type="button" id="choose">${t('Inspect a junction', '查看路口')}${icon('up')}</button>`;
   $('choose').onclick = () => inspectJunction(run.city.scenario.incident.node);
@@ -135,16 +129,19 @@ function maps() {
   for (const [i, el] of [...document.querySelectorAll('.world')].entries()) {
     const name = i ? t('Intervention', '干预世界') : t('Original world', '原始世界');
     el.querySelector('h2').textContent = el.querySelector('canvas').ariaLabel = name;
-    el.querySelector('.pending').textContent = t('Testing alternatives...', '正在测试方案…');
+    el.querySelector('.pending').textContent = !i ? t('Measuring traffic...', '正在测量车流…') :
+      run.decision ? shortPlan(run.decision.plan[0]) : t('Testing alternatives...', '正在测试方案…');
     const expand = el.querySelector('.expand');
     expand.title = expand.ariaLabel = el.classList.contains('focus') ? t('Compare worlds', '对照显示') : t('Expand map', '展开地图');
     const data = i === 0 ? run.base : run.alt;
     const action = data?.plan?.[0];
     const node = action?.node ?? run.city.scenario.incident.node;
     const pin = el.querySelector('.pin');
+    if (!data) pin.hidden = true;
     pin.innerHTML = `${icon(action ? 'signal' : 'alert')}${nameOf(node)} <span>${action ? adjustment(action) : t('Incident', '事故')}</span>`;
     pin.onclick = () => inspectJunction(node);
     el.querySelector('.pending').hidden = Boolean(data);
+    el.querySelector('canvas').style.visibility = data ? '' : 'hidden';
     const m = data?.metrics;
     const stats = [
       [t('Avg. delay', '平均延误'), m && fmt(m.mean_delay), 's'],
@@ -156,127 +153,146 @@ function maps() {
     el.querySelector('.metrics').innerHTML = stats.map(([name, value, suffix]) =>
       `<div><span>${name}</span><strong>${value ?? '&ndash;'}<small>${value ? suffix : ''}</small></strong></div>`).join('');
   }
+  $('chart').style.visibility = run.base ? '' : 'hidden';
   updateChart();
 }
 
 function updateStats() {
-  $('stats').innerHTML = [[run.worlds, t('Worlds', '平行世界')],
-    [run.containers, run.city.executor === 'modal' ? t('Containers', '容器') : t('Workers', '本地进程')],
-    [run.rounds.length, t('Rounds', '搜索轮次')]].map(([num, label]) =>
-    `<div><strong>${num}</strong><span>${label}</span></div>`).join('');
-}
-
-function dotColour(delay) {
-  const base = run.base.metrics.mean_delay;
-  const gain = (base - delay) / Math.max(1, base - run.base.clean.mean_delay);
-  return gain > .75 ? '#4fe6b6' : gain > .38 ? '#409f98' : gain > .1 ? '#659bcb' :
-    gain > -.1 ? '#45617f' : gain > -.55 ? '#b07c63' : '#ea7565';
-}
-
-function dots(round) {
-  const rows = new Map(round.rows?.map(row => [row.label, row]));
-  return round.labels.map((label, i) => {
-    const row = rows.get(label);
-    return Array.from({length: round.seeds}, (_, s) => {
-      const delay = row?.delays[s] ?? round.delays[`${i}:${s}`];
-      const title = row ? `${describe(row.plan[0]).replace(/<\/?b>/g, '')} · ${delay}s` : label;
-      return `<i id="w${round.round}-${i}-${s}" title="${esc(title)}" style="background:${delay ? dotColour(delay) : 'var(--line)'}"></i>`;
-    }).join('');
-  }).join('');
-}
-
-function step(symbol, title, body, current = false) {
-  return `<div class="step${current ? ' current' : ''}"><div>${icon(symbol)}</div>
-    <div><h3>${title}</h3><p>${body}</p></div></div>`;
+  const cloud = run.city.executor === 'modal';
+  const live = !run.final && run.capacity && performance.now() - run.capacity.at < 4000;
+  $('done').textContent = run.worlds;
+  $('workers').textContent = live ? run.capacity.runners : run.containers;
+  $('worker-label').textContent = !cloud ? t('Workers', '本地进程') : live ? t('Live containers', '存活容器') :
+    run.final ? t('Containers used', '使用过的容器') : t('Containers seen', '已返回容器');
+  if (run.final) {
+    $('elapsed').textContent = `${fmt(run.final.seconds)}s`;
+    return;
+  }
+  $('elapsed').textContent = `${fmt((performance.now() - run.started) / 1000)}s`;
+  const batch = run.batch;
+  if (!batch) return;
+  const returned = run.worlds - batch.start;
+  $('jobs').max = batch.size;
+  $('jobs').value = returned;
+  const running = live && run.capacity.running != null ?
+    t(` · ${run.capacity.running} running`, ` · 运行中 ${run.capacity.running}`) : '';
+  $('completed').textContent = `${returned} / ${batch.size} ${t('jobs', '个任务')}${running}`;
+  $('latest').textContent = returned ? jobLabel(run, run.jobs.at(-1)) :
+    t('Waiting for the first result…', '等待首个结果…');
 }
 
 function report() {
-  updateStats();
   const final = run.final;
   const badge = run.recorded ? t('Replay', '回放') : final ? t('Complete', '已完成') : t('Running', '运行中');
   $('status').className = final ? 'ready' : 'running';
   if ($('status').textContent !== badge) {
     $('status').innerHTML = (final ? icon(run.recorded ? 'play' : 'check') : '<i></i>') + badge;
   }
-  const first = run.base?.chain[0], last = run.rounds.at(-1);
+  const last = run.rounds.at(-1);
   const engine = engineName(run.city.executor);
-  const plannerName = run.planner?.model || (run.planner?.kind === 'trial' ? t('Manual trial', '指定实验') : t('Adaptive search', '自适应搜索'));
-  let text = step('search', t('Locate the bottleneck', '定位瓶颈'), first?.first_full >= 0
-    ? t(`${first.from} &rarr; ${first.to} filled at ${clock(first.first_full)}. The queue spread upstream.`,
-        `${first.from} &rarr; ${first.to} 在 ${clock(first.first_full)} 达到饱和，车队向上游蔓延。`)
-    : run.base ? t('Measured the incident and its upstream queues.', '已测量事故和上游的拥堵情况。') :
-      t('Comparing the incident with normal traffic...', '正在对照事故组和无事故组…'), !run.base);
-  const plans = run.rounds.reduce((n, r) => n + r.plans, 0);
-  if (last) {
-    text += step('layers', t('Simulate parallel worlds', '并行模拟'), t(
-      `${plans} ${plans === 1 ? 'plan' : 'plans'} &times; ${last.seeds} seeds &middot; ${engine}`,
-      `${engine} 并行测试 ${plans} 种方案 &times; ${last.seeds} 组车流。`), !last.rows);
-    text += `<div class="dots" role="img" aria-label="${t('Search outcomes', '搜索结果')}">${run.rounds.map(dots).join('')}</div>`;
+  if (run.recorded && run.city.benchmark) {
+    $('source').innerHTML = `<button aria-label="${t('View Modal dashboard history', '查看 Modal 控制台记录')}">Modal${icon('up')}</button>`;
+    $('source').firstChild.onclick = () => {
+      evidence();
+      $('modal-receipt').focus({preventScroll: true});
+      $('modal-receipt').scrollIntoView({block: 'start'});
+    };
+  } else {
+    $('source').innerHTML = dashboard(run.city, engine) || engine;
   }
-  if (final?.holdout) {
-    const {base, alt} = final.holdout;
-    const n = alt.delays.filter((v, i) => v < base.delays[i]).length;
-    const delta = percent(change(base.mean_delay, alt.mean_delay));
-    text += step('check', run.rounds.length > 1 ? t('Refine & verify', '细化与复验') : t('Verify', '独立复验'),
-      t(`${n}/${base.delays.length} new seeds improved &middot; ${delta} delay`,
-        `${n}/${base.delays.length} 组新车流改善，延误 ${delta}`));
-  } else if (!final && run.base && last?.rows) {
-    text += step('target', t('Evaluate the results', '评估模拟结果'), esc(run.notes.at(-1) || run.status), true);
+  $('world-label').textContent = t('Worlds', '平行世界');
+  $('elapsed-label').textContent = final ? t('Agent time', '实验用时') : t('Elapsed', '已用时间');
+  $('batch').hidden = Boolean(final) || !run.batch;
+  if (!$('batch').hidden) {
+    const name = run.batch.phase === 'search' ? t(`Round ${last.round}`, `第 ${last.round} 轮`) :
+      run.batch.phase === 'validation' ? t('Unseen traffic', '独立复验') : t('References', '对照实验');
+    if ($('phase').textContent !== name) $('phase').textContent = name;
   }
-  $('feed').innerHTML = text;
+  updateStats();
+  const plannerName = run.planner?.model || (run.planner?.kind === 'trial' ? t('Manual trial', '指定实验') :
+    !run.planner && planner === 'claude' ? 'Claude' : t('Adaptive search', '自适应搜索'));
+  $('feed').innerHTML = activity(run);
+  $('trace').disabled = !final;
   $('evidence').disabled = !final;
   if (final) {
     const diff = change(final.baseline.mean_delay, final.metrics.mean_delay);
     const label = {trial: t('Trial result', '指定试验'), partial: t('Partial recovery', '部分改善'),
       unchanged: t('No improvement', '未发现改善'), fastest: t('Lowest delay', '最低延误')}[final.reason];
     $('result').classList.toggle('worse', diff > 0);
-    $('result').innerHTML = `<div class="verdict">${icon('signal')}${label || t('Recommended change', '推荐干预')}</div>
+    $('result').innerHTML = `<div class="verdict">${icon('signal')}${label || t(`Lowest cost for ≥${run.city.recovery * 100}% recovery`, `恢复至少 ${run.city.recovery * 100}% 的最低代价方案`)}</div>
       <h3>${describe(final.plan[0])}</h3><div class="impact">
       <strong>${percent(diff)}</strong><span>${t('mean delay', '平均延误')}</span></div>
-      <div class="origin">${esc(plannerName)} &middot; ${engine} &middot; ${final.seconds}s</div>`;
+      <div class="origin">${esc(plannerName)} · ${engine} · ${final.rounds} ${t(final.rounds === 1 ? 'round' : 'rounds', '轮')}</div>`;
   } else {
     $('result').classList.remove('worse');
+    const progress = run.batch?.phase === 'validation' ? t('Testing the chosen plan on unseen traffic.', '在新车流上复验已选方案。') :
+      last && !last.rows ? hypothesis(last) : run.planner?.kind === 'llm' && run.notes.length ? run.notes.at(-1) :
+        last ? t('Ranking the measured results…', '正在按实测结果排序…') : run.base ? t('Planning experiments…', '正在提出方案…') :
+          t('Measuring the two reference cities…', '正在测量两组对照城市…');
     $('result').innerHTML = `<div class="verdict">${icon('spark')}${esc(plannerName)}</div>
-      <p>${esc(last && !last.rows ? hypothesis(last) : run.status || t('Starting experiment...', '正在启动实验…'))}</p>
-      <div class="loading"></div>`;
+      <p>${esc(progress)}</p>`;
   }
 }
 
 function receive(ev) {
+  if (ev.type === 'capacity') {
+    run.capacity = {...ev, at: performance.now()};
+    return;
+  }
   if (ev.type === 'world') {
-    const round = run.rounds[ev.round - 1];
-    round.delays[ev.job_id] = ev.delay;
-    const dot = $(`w${ev.round}-${ev.job_id.replace(':', '-')}`);
-    if (dot) dot.style.background = dotColour(ev.delay);
+    run.jobs.push(ev);
     run.worlds = ev.worlds; run.containers = ev.containers;
-    updateStats();
+    if (!run.recorded) updateStats();
     return;
   }
   switch (ev.type) {
-    case 'city': run.city = ev; break;
-    case 'status': run.status = ev.text; break;
-    case 'baseline': run.base = ev; break;
+    case 'city':
+      // The first recordings used fixed seeds and recovery but omitted them from the trace.
+      run.city = {...ev, search_seeds: ev.search_seeds ?? [0, 1, 2],
+        holdout_seeds: ev.holdout_seeds ?? [3, 4, 5], recovery: ev.recovery ?? .85};
+      if (!run.recorded) view.reset(run.city);
+      break;
+    case 'status':
+      if (ev.jobs) run.batch = {phase: ev.phase, size: ev.jobs, start: run.worlds};
+      break;
+    case 'baseline': {
+      const delay = ev.metrics.mean_delay;
+      run.base = {...ev, target: ev.target ?? delay - run.city.recovery * Math.max(0, delay - ev.clean.mean_delay)};
+      break;
+    }
     case 'planner': run.planner = ev; break;
     case 'thought': run.notes.push(ev.text); break;
-    case 'round_start': run.rounds.push({...ev, delays: {}}); break;
-    case 'round_done': Object.assign(run.rounds[ev.round - 1], {rows: ev.rows, seconds: ev.seconds}); break;
+    case 'round_start':
+      run.rounds.push({...ev});
+      run.batch = {phase: 'search', size: ev.worlds, start: run.worlds};
+      break;
+    case 'round_done':
+      Object.assign(run.rounds[ev.round - 1], {rows: ev.rows, seconds: ev.seconds,
+        returned: ev.worlds, containers: ev.containers});
+      break;
     case 'candidate': run.alt = ev; break;
-    case 'final': run.final = ev; run.alt = ev; break;
+    case 'decision':
+      run.decision = ev;
+      // Don't show the first-round leader while validating a different signal timing.
+      if (run.alt?.label !== ev.label) run.alt = null;
+      break;
+    case 'final': run.final = run.alt = run.decision = ev; break;
     case 'error': throw Error(ev.text);
   }
   if (['baseline', 'round_done', 'final'].includes(ev.type)) {
     run.worlds = ev.worlds; run.containers = ev.containers;
   }
   if (!run.recorded) {
-    if (['baseline', 'candidate', 'final'].includes(ev.type)) maps();
+    if (['baseline', 'candidate', 'decision', 'final'].includes(ev.type)) maps();
     report();
   }
 }
 
 function demo(seven = false) {
+  const lastSite = run && nameOf(run.city.scenario.incident.node);
   run = {...empty(), recorded: true};
-  if (seven) run.base = saved.find(ev => ev.type === 'baseline');
   (seven ? trial : saved).forEach(receive);
+  if (lastSite !== nameOf(run.city.scenario.incident.node)) view.reset(run.city);
   $('q').value = questions()[seven ? 1 : 0];
   $('notice').hidden = true;
   layout();
@@ -305,7 +321,7 @@ function playDemo() {
 
 async function start() {
   if (controller) return controller.abort();
-  if (staticMode) return playDemo();
+  if (staticMode) return searchReplay(run, popup);
   const question = $('q').value.trim();
   if (!question) {
     $('q').value = '';
@@ -316,14 +332,16 @@ async function start() {
   examples(false);
   const previous = run;
   controller = new AbortController();
-  run = {...empty(), city: {...previous.city, executor}, base: previous.base,
-    status: t('Preparing the two reference simulations...', '正在启动对照组…')};
+  const scenario = saved[0].scenario;
+  const incident = {...scenario.incident, node: incidentNode ?? scenario.incident.node};
+  run = {...empty(), started: performance.now(), city: {executor, n: saved[0].n, scenario: {...scenario, incident}}};
   controls(); report(); maps();
+  const ticker = setInterval(updateStats, 250);
   try {
     // Read SSE with fetch: a disconnected client must not auto-retry a paid run.
     const response = await fetch('./api/run', {
       method: 'POST', signal: controller.signal, headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({question, executor, planner}),
+      body: JSON.stringify({question, executor, planner, incident_node: incidentNode, clear_after_minutes: clearAfter}),
     });
     if (!response.ok) {
       const {detail} = await response.json();
@@ -349,12 +367,14 @@ async function start() {
     if (now < run.city.scenario.incident.start || now >= run.city.scenario.duration) seek(2650);
   } catch (err) {
     run = previous;
+    view.reset(run.city);
     $('notice').textContent = err.name === 'AbortError'
       ? t('Stopped. In-flight workers may take a moment to finish. Showing the previous result.', '已停止。正在运行的任务需要片刻结束，当前显示上次结果。')
       : err.message + t(' Showing the previous experiment.', ' 仍显示上次实验结果。');
     $('notice').hidden = false;
     maps(); report();
   } finally {
+    clearInterval(ticker);
     controller = null; controls();
   }
 }
@@ -407,18 +427,29 @@ function inspectJunction(node) {
 
 function settings() {
   if (staticMode) return popup(t('Recorded experiments', '实验回放'),
-    `<p>${t('Both replays were computed locally. To run new experiments or use Modal, start the server from the repository.', '这两个实验均在本地算出。运行新实验或接入 Modal，请从仓库启动 Python 服务。')}</p>
+    `<p>${t(`The search ran on ${engineName(saved[0].executor)}. The separate +7s trial ran on a local CPU. Playback starts no jobs. Start the Python server for new experiments.`,
+      `搜索实跑于 ${engineName(saved[0].executor)}，单独的 +7 秒试验来自本地 CPU。回放不会启动计算。运行新实验请启动 Python 服务。`)}</p>
      <a href="https://github.com/ren92022-hub/butterfly-city#run-locally" target="_blank" rel="noopener">GitHub ${icon('up')}</a>`);
   const status = config.modal ? t('SDK profile detected', '已检测到 SDK 配置') : t('Sign-in needed', '需要授权');
-  popup(t('Compute settings', '计算设置'), `
+  const city = saved[0], site = incidentNode ?? city.scenario.incident.node;
+  const duration = (city.scenario.duration - city.scenario.incident.start) / 60;
+  popup(t('Next experiment', '下次实验'), `
     <p>${t('Choose where the next experiment runs. Opening a replay uses no API credits.', '选择下次实验的计算方式。回放不会消耗云端额度。')}</p>
     <label>${t('Simulation', '仿真环境')}<select id="backend">
       <option value="local" ${config.hosted ? 'disabled' : ''}>${engineName('local')}</option>
       <option value="modal" ${config.modal ? '' : 'disabled'}>Modal &middot; ${status}</option></select></label>
     <label>${t('Planner', '规划器')}<select id="planner">
       <option value="adaptive">${t('Adaptive search', '自适应搜索')}</option>
-      <option value="claude" ${config.claude ? '' : 'disabled'}>Claude${config.claude ? '' : ' · API key required'}</option>
+      <option value="claude" ${config.claude ? '' : 'disabled'}>Claude${config.claude ? '' : t(' · API key required', ' · 需要 API 密钥')}</option>
     </select></label>
+    <label>${t('Incident at', '事故路口')}<select id="site">${city.signals.map((_, i) =>
+      i % city.n ? `<option value="${i}">${nameOf([Math.floor(i / city.n), i % city.n])}</option>` : '').join('')}</select></label>
+    <label>${t('Restore capacity after', '恢复通行能力')}<select id="clear">
+      <option value="">${t(`Keep incident (${duration} min)`, `全程保留事故（${duration} 分钟）`)}</option>
+      ${[5, 10, 20, 30].map(m => `<option value="${m}">${m} ${t('minutes', '分钟后')}</option>`).join('')}
+    </select></label>
+    <p>${t('The eastbound approach loses 75% of its capacity at 04:00 in both cities. Restoring capacity does not erase the queue.',
+      '两座城市均在 04:00 发生事故，东向入口通行能力下降 75%。恢复通行能力后，排队车辆仍需逐辆通过。')}</p>
     <h3>Modal</h3><p>${t('Each world is a separate Modal function input. A cloud run uses credits and starts only when you choose Run on Modal.', '每个平行世界独立提交给 Modal 函数。仅在点击「在 Modal 运行」时使用云端额度。')}</p>
     ${config.modal ? '' : `<p>${t('From the project folder, authorise in Chrome, then restart the server:', '在项目目录执行命令，在 Chrome 中授权后重启服务：')}</p>
       <code>.venv/bin/modal token new --expires-in 8h</code>`}
@@ -426,17 +457,25 @@ function settings() {
     <button class="primary" id="apply">${t('Done', '确定')}${icon('check')}</button>`);
   $('backend').value = executor;
   $('planner').value = planner;
+  $('site').value = site[0] * city.n + site[1];
+  $('clear').value = clearAfter ?? '';
   $('apply').onclick = () => {
     executor = $('backend').value; planner = $('planner').value;
+    const id = Number($('site').value);
+    const node = [Math.floor(id / city.n), id % city.n];
+    incidentNode = nameOf(node) === nameOf(city.scenario.incident.node) ? null : node;
+    clearAfter = Number($('clear').value) || null;
     controls(); $('dialog').close();
   };
 }
 
 function explain() {
+  const {incident} = run.city.scenario, site = nameOf(incident.node);
   popup(t('How it works', '运行原理'), `
     <h3>${t('One change, two worlds', '一个变量，两个世界')}</h3>
     <p>${t('5,000 drivers share 144 signalised junctions over 50 simulated minutes.', '在 50 分钟的模拟中，5,000 名司机在 144 个路口之间出行。')}</p>
-    <p>${t('At 04:00 the eastbound approach to F6 loses 75% of its discharge capacity. The incident stays in both cities. Only one signal can change. Both cities use the same driver-specific trip and dwell sequences.', '第 4 分钟，F6 东向入口通行能力下降 75%。两边都保留事故，只有一个路口的配时可以不同。每名司机在两个世界都使用相同的行程和停留随机序列。')}</p>
+    <p>${t(`From ${clock(incident.start)} to ${clock(incident.end)}, the eastbound approach to ${site} loses 75% of its capacity in both cities. Only one signal can change. Both cities use the same driver-specific trip and dwell sequences.`,
+      `${clock(incident.start)} 至 ${clock(incident.end)}，两座城市的 ${site} 东向入口通行能力均下降 75%。只有一个路口的配时可以不同。每名司机在两个世界都使用相同的行程和停留随机序列。`)}</p>
     <h3>${t('What is the smallest change?', '如何衡量最小代价？')}</h3>
     <p>${t('The agent tests green splits, offsets and cycle lengths. Cost is seconds changed, with offsets weighted by half. It seeks the cheapest tested plan removing at least 85% of incident-induced delay without worsening any of the three search seeds. Three new seeds check the result.', '测试绿灯分配、相位偏移和周期长度。代价按改动秒数计算，偏移量权重为一半。在试过的方案中，选择消除至少 85% 事故额外延误且三组搜索车流均无恶化的最低代价方案，再用三组新车流复验。')}</p>
     <h3>${t('Reading the replay', '如何读图')}</h3>
@@ -452,42 +491,59 @@ function hypothesis(round) {
 
 function evidence() {
   const f = run.final, rows = run.rounds.flatMap(r => r.rows).sort((a, b) => a.mean_delay - b.mean_delay);
-  const held = f.holdout;
-  const decisions = run.rounds.map(r => `<p><b>${t('Round', '轮次')} ${r.round} &middot; ${r.plans} &times; ${r.seeds} &middot; ${r.seconds}s</b><br>
-    ${esc(hypothesis(r))}. ${t('Best mean delay', '最低平均延误')}: ${r.rows[0].mean_delay}s.
-    ${describe(r.rows[0].plan[0])}</p>`).join('');
-  const link = run.city.dashboard;
+  const held = f.holdout, city = run.city, inc = city.scenario.incident;
+  const decisions = run.rounds.map(r => {
+    const best = r.rows[0];
+    const note = run.planner.kind === 'adaptive' && r.round === 1 && run.notes[0];
+    const result = note ? esc(t(note, `${shortPlan(best.plan[0])} 的平均延误最低，为 ${fmt(best.mean_delay)}s。` +
+      (city.request?.fastest ? '逐秒细化还能进一步降低延误吗？' : '改动更小，能否保留大部分收益？'))) :
+      `${t('Best mean delay', '最低平均延误')}: ${fmt(best.mean_delay)}s. ${describe(best.plan[0])}`;
+    return `<p><b>${t('Round', '轮次')} ${r.round} · ${r.plans} × ${r.seeds} = ${r.worlds} ${t('jobs', '个任务')} · ${r.seconds}s</b><br>
+      ${esc(hypothesis(r))}. ${result}</p>`;
+  }).join('');
   const seven = rows.find(r => r.plan[0].type === 'green_shift' && r.plan[0].delta === -7 && nameOf(r.plan[0].node) === 'F6');
-  const seedRows = (group, a, b) => a.delays.map((v, i) => `<tr><td>${group} ${i + 1}</td><td>${fmt(v)}s</td>
+  const seedRows = (group, seeds, a, b) => a.delays.map((v, i) => `<tr><th scope="row">${group} ${seeds[i]}</th><td>${fmt(v)}s</td>
     <td>${fmt(b.delays[i])}s</td><td>${percent(change(v, b.delays[i]))}</td></tr>`).join('');
   const reason = {trial: '这是指定条件的对照试验，不是自动优化的推荐。', partial: '未达到恢复目标。此方案为已测试方案中平均延误最低的一种。',
     cheapest: '在三组搜索车流均无恶化，且平均消除至少 85% 事故额外延误的已测试方案中，选择代价最低的方案。',
     fastest: '该方案是已测试方案中平均延误最低的一种。', unchanged: '未发现比原始世界平均延误更低的方案。'};
-  popup(t('Experiment results', '实验详情'), `
-    <p>${esc(run.recorded ? questions()[f.reason === 'trial' ? 1 : 0] : run.city.question)}</p>
+  popup(t('Run details', '实验详情'), `
+    <div class="evidence-head"><strong>${engineName(city.executor)} · ${f.worlds} ${t('worlds', '个世界')} · ${fmt(f.seconds)}s ${t('agent time', '实验用时')}</strong>
+      <button class="secondary" id="download">${icon('download')}${t('Download results', '下载实验结果')}</button></div>
+    <p>${esc(run.recorded ? questions()[f.reason === 'trial' ? 1 : 0] : city.question)}<br>
+      ${t('Incident', '事故')} · ${nameOf(inc.node)} · ${clock(inc.start)}–${clock(inc.end)}</p>
     <h3>${describe(f.plan[0])}</h3><p>${esc(zh && run.planner?.kind !== 'llm' ? reason[f.reason] : f.explanation)}</p>
-    <p>${t('Mean delay without the incident', '无事故平均延误')}: ${fmt(f.clean.mean_delay)}s &middot; ${t('Cost', '代价')}: ${f.cost}</p>
-    ${seven && f.metrics.label !== seven.label ? `<p class="callout">${t('What about +7s at F6?', 'F6 只延长 7 秒呢？')} ${fmt(seven.mean_delay)}s ${t('mean delay', '平均延误')} (${percent(change(f.baseline.mean_delay, seven.mean_delay))}).
+    ${measurements(f.baseline, f.metrics, shortPlan(f.plan[0]))}
+    ${benchmark(run)}
+    <h3>${t('How the agent chose', '智能体如何选择')}</h3>
+    <p>${t('Mean delay without the incident', '无事故平均延误')}: ${fmt(f.clean.mean_delay)}s · ${t('Cost', '代价')}: ${f.cost}
+      ${['cheapest', 'partial'].includes(f.reason) ? ` · ${t('Delay limit', '延误上限')}: ${fmt(run.base.target)}s` : ''}</p>
+    <p>${city.search_seeds.length * 2} ${t('reference worlds', '个对照世界')} + ${rows.length} × ${city.search_seeds.length} ${t('search jobs', '个搜索任务')}${held ? ` + ${city.holdout_seeds.length * 2} ${t('validation jobs', '个复验任务')}` : ''} = ${f.worlds}.
+      ${t('Repeat renders are excluded.', '重绘不重复计数。')}</p>${decisions}
+    ${run.planner.kind === 'llm' ? run.notes.map(note => `<p>${esc(note)}</p>`).join('') : ''}
+    ${seven && f.metrics.label !== seven.label && nameOf(inc.node) === 'F6' && inc.end === city.scenario.duration ? `<p class="callout">${t('What about +7s at F6?', 'F6 只延长 7 秒呢？')} ${fmt(seven.mean_delay)}s ${t('mean delay', '平均延误')} (${percent(change(f.baseline.mean_delay, seven.mean_delay))}).
       <button id="seven">${t('Replay +7s', '回放 +7 秒')}${icon('right')}</button></p>` : ''}
-    <table aria-label="${t('Mean delay per demand seed', '各组车流平均延误')}"><thead><tr><th>${t('Demand', '车流')}</th><th>${t('Original', '原始')}</th><th>${t('Intervention', '干预')}</th><th>${t('Change', '变化')}</th></tr></thead>
-    <tbody>${seedRows(t('Search', '搜索'), f.baseline, f.metrics)}${held ? seedRows(t('Unseen', '复验'), held.base, held.alt) : ''}</tbody></table>
-    <h3>${engineName(run.city.executor)} &middot; ${f.worlds} ${t('worlds', '个世界')}</h3>
-    ${link?.startsWith('https://modal.com/') ? `<a href="${esc(link)}" target="_blank" rel="noopener">Modal dashboard ${icon('up')}</a>` : ''}
-    <p>${t('Six reference worlds and three per candidate. The selected change gets six more worlds for verification. Map replays do not count.', '六个基准世界，每个方案三组车流，最终改动另有三对复验。回放不重复计数。')}</p>${decisions}
-    ${run.notes.map(note => `<p>${esc(note)}</p>`).join('')}
-    <button class="secondary" id="download">${icon('download')}${t('Download all results', '下载完整实验结果')}</button>
+    <h3>${t('Mean delay by traffic pattern', '各组车流平均延误')}</h3>
+    <table id="seeds"><thead><tr><th scope="col">${t('Seed', '车流')}</th><th scope="col">${t('Original', '原始')}</th><th scope="col">${t('Intervention', '干预')}</th><th scope="col">${t('Change', '变化')}</th></tr></thead>
+    <tbody>${seedRows(t('Search', '搜索'), city.search_seeds, f.baseline, f.metrics)}${held ? seedRows(t('Unseen', '复验'), city.holdout_seeds, held.base, held.alt) : ''}</tbody></table>
     <h3 id="tested">${rows.length} ${t(rows.length === 1 ? 'tested plan' : 'tested plans', '种已测试方案')}</h3>
-    <table aria-labelledby="tested"><thead><tr><th>${t('Change', '改动')}</th><th>${t('Cost', '代价')}</th><th>${t('Delay', '延误')}</th><th>${t('Worst', '最差')}</th></tr></thead>
+    <table aria-labelledby="tested"><thead><tr><th scope="col">${t('Change', '改动')}</th><th scope="col">${t('Cost', '代价')}</th><th scope="col">${t('Delay', '延误')}</th><th scope="col">${t('Worst', '最差')}</th></tr></thead>
     <tbody>${rows.map(r => {
-      const a = r.plan[0];
-      return `<tr ${r.label === f.label ? 'class="selected"' : ''}><td>${nameOf(a.node)} ${a.type === 'green_shift' ? direction(a.delta) : setting(a.type)} ${adjustment(a)}</td>
+      return `<tr ${r.label === f.label ? 'class="selected"' : ''}><td>${shortPlan(r.plan[0])}</td>
         <td>${r.cost}</td><td>${fmt(r.mean_delay)}s</td><td>${fmt(r.worst_delay)}s</td></tr>`;
     }).join('')}</tbody></table>`);
   if ($('seven')) $('seven').onclick = () => {
     $('dialog').close(); compare(true);
   };
   $('download').onclick = () => {
-    const json = JSON.stringify({question: run.city.question, scenario: run.city.scenario, executor: run.city.executor,
+    const json = JSON.stringify({question: city.question, scenario: city.scenario, executor: city.executor,
+      dashboard: city.dashboard, benchmark: city.benchmark, containers: f.containers, agent_seconds: f.seconds,
+      startup_seconds: f.startup_seconds ?? city.benchmark?.startup_seconds,
+      total_seconds: f.total_seconds ?? city.benchmark?.total_seconds,
+      batch_seconds: f.batch_seconds, render_seconds: f.render_seconds,
+      render_calls: f.render_calls, jobs: run.jobs, reason: f.reason, target: run.base.target,
+      recovery: city.recovery, notes: run.notes,
+      search_seeds: city.search_seeds, holdout_seeds: city.holdout_seeds, request: city.request,
       planner: run.planner, recorded: run.recorded, plan: f.plan, baseline: f.baseline, clean: f.clean, chosen: f.metrics,
       holdout: held, rounds: run.rounds, worlds: f.worlds, upstream: run.base.chain}, null, 2);
     const a = document.createElement('a');
@@ -526,7 +582,8 @@ function tick(ts) {
   view.draw(run.city, run.base, run.alt, now);
   drawChart($('chart'), curves, run.city.scenario, chartTime ?? now, t('Incident', '事故'));
   const i = Math.round(now / run.city.scenario.frame_every);
-  $('chart').ariaLabel = `${$('measure').selectedOptions[0].text} ${time}: ${curves[0][i]} / ${curves[1][i] ?? '-'}`;
+  $('chart').ariaLabel = `${$('measure').selectedOptions[0].text} ${time}: ${t('Original', '原始')} ${curves[0][i]}, ` +
+    `${t('Intervention', '干预')} ${curves[1][i] ?? '-'}`;
 }
 
 function events() {
@@ -552,16 +609,25 @@ function events() {
   });
   $('language').onclick = () => {
     const i = questions().indexOf($('q').value);
-    zh = !zh;
-    try { localStorage.setItem('butterfly-language', zh ? 'zh' : 'en'); } catch { /* Session only. */ }
+    switchLanguage();
     if (i !== -1) $('q').value = questions()[i];
     layout();
   };
   $('engine').onclick = settings;
   $('about').onclick = explain;
-  $('close').onclick = () => $('dialog').close();
-  $('dialog').onclick = e => { if (e.target === $('dialog')) $('dialog').close(); };
+  const dialog = $('dialog');
+  $('close').onclick = () => dialog.close();
+  if (!('closedBy' in dialog)) {
+    const outside = e => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside;
+    dialog.onpointerdown = e => { pressedOutside = outside(e); };
+    dialog.onpointerup = e => { if (pressedOutside && outside(e)) dialog.close(); };
+  }
   $('evidence').onclick = evidence;
+  $('trace').onclick = () => searchReplay(run, popup);
   $('replay').onclick = () => { demo(); playDemo(); };
   $('trial').onclick = () => compare(run.recorded && run.final.reason !== 'trial');
   $('play').onclick = () => {
@@ -600,9 +666,14 @@ function events() {
 async function readRecording(name) {
   const data = await fetch(`./${name}.json.gz`).then(r => r.arrayBuffer());
   const raw = new Uint8Array(data);
-  return raw[0] === 31 && raw[1] === 139
+  const events = raw[0] === 31 && raw[1] === 139
     ? await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('gzip'))).json()
     : JSON.parse(new TextDecoder().decode(data));
+  // The original +7s recording shared the untreated map with the full search.
+  if (name === 'trial' && !events.some(ev => ev.type === 'baseline')) {
+    events.splice(1, 0, saved.find(ev => ev.type === 'baseline'));
+  }
+  return events;
 }
 
 async function load() {

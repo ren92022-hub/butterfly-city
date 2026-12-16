@@ -8,7 +8,7 @@ import time
 import anthropic
 
 from butterfly.city import DEFAULT_SCENARIO, build_network, plan_cost
-from butterfly.search import ACTION_TYPES, RECOVERY, Request, describe, probes, recommend, refine, spillback
+from butterfly.search import ACTION_TYPES, RECOVERY, Request, describe, probes, recommend, recovery_target, refine, spillback
 
 SEEDS = [0, 1, 2]
 HOLDOUT = [3, 4, 5]
@@ -40,7 +40,7 @@ TOOLS = [
     {
         "name": "run_parallel_worlds",
         "description": "Simulate many intervention plans in parallel. Each plan runs once per demand seed. "
-                       "Returns mean and worst-seed delay per plan, sorted best first.",
+                       "Returns paired delays, recovery target, cost, throughput and congestion, sorted by delay.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -166,8 +166,8 @@ def city_brief(sc, baseline_frames, clean, base):
         f"City: {n}x{n} signalised grid, {sc['fleet']} vehicles making trips for {sc['duration']} s.",
         f"Two-lane arterials: rows {sc['arterials']} (east-west) and columns {sc['arterials']} (north-south). Other streets have one lane.",
         f"Downtown attractor at {sc['downtown']}.",
-        f"Incident: from t={inc['start']} s the approach entering intersection {inc['node']} travelling {inc['dir']} "
-        f"keeps only {int(inc['capacity_factor'] * 100)}% of its discharge capacity. It cannot be cleared.",
+        f"Incident: from t={inc['start']} s to t={inc['end']} s the approach into {inc['node']} travelling {inc['dir']} "
+        f"keeps only {int(inc['capacity_factor'] * 100)}% of its discharge capacity. The schedule is fixed.",
         f"Without the incident: mean delay {clean['mean_delay']} s/trip, {clean['throughput_end']} trips/min at the end, "
         f"{clean['jammed_end'] * 100:.0f}% of road segments jammed.",
         f"With the incident (baseline to beat): mean delay {base['mean_delay']} s/trip, {base['throughput_end']} trips/min at the end, "
@@ -200,21 +200,26 @@ class Run:
         self.use_llm = use_llm and not self.request.exact
         self.round = 0
         self.total_worlds = 0
-        self.containers = set()
+        self.containers = {}
+        self.render_calls = 0
+        self.batch_seconds = self.render_seconds = 0.0
         self.history = {}
         self.preview = None
 
     # ---- execution -------------------------------------------------------
-    def _run_jobs(self, jobs, round_id=None):
+    def _run_jobs(self, jobs, phase):
         out = []
+        start = time.monotonic()
         for res in self.ex.run(jobs):
             self.total_worlds += 1
-            self.containers.add(res.get("container"))
+            worker = self.containers.setdefault(res["container"], len(self.containers) + 1)
             out.append(res)
-            if round_id is not None:
-                self.emit({"type": "world", "round": round_id, "job_id": res["job_id"],
-                           "delay": res["mean_delay"], "container": res.get("container"),
-                           "containers": len(self.containers), "worlds": self.total_worlds})
+            # Keep return order for the trace. Ranking below still pairs by seed.
+            self.emit({"type": "world", "phase": phase, "round": self.round if phase == "search" else None,
+                       "job_id": res["job_id"], "delay": res["mean_delay"], "worker": worker,
+                       "sim_seconds": res.get("sim_seconds"), "elapsed": round(time.monotonic() - self.started, 3),
+                       "containers": len(self.containers), "worlds": self.total_worlds})
+        self.batch_seconds += time.monotonic() - start
         return out
 
     def replay(self, plan, with_incident=True):
@@ -223,7 +228,10 @@ class Run:
         job = {"scenario": self.sc, "plan": plan, "seed": 0, "frames": True, "job_id": "replay",
                "with_incident": with_incident}
         # Rendering the same world again is not an additional experiment.
+        start = time.monotonic()
         self.preview, = self.ex.run([job])
+        self.render_seconds += time.monotonic() - start
+        self.render_calls += 1
         self.preview["plan"] = plan
         return self.preview
 
@@ -237,9 +245,9 @@ class Run:
                 for i, p in enumerate(plans) for s in SEEDS]
         self.emit({"type": "round_start", "round": rid, "hypothesis": hypothesis, "plans": len(plans),
                    "worlds": len(jobs), "executor": self.ex.name,
-                   "labels": [plan_label(p) for p in plans], "seeds": len(SEEDS)})
-        t0 = time.time()
-        results = self._run_jobs(jobs, rid)
+                   "labels": [plan_label(p) for p in plans], "actions": [p[0] for p in plans], "seeds": len(SEEDS)})
+        t0 = time.monotonic()
+        results = self._run_jobs(jobs, "search")
         by_plan = {}
         for r in results:
             by_plan.setdefault(int(r["job_id"].split(":")[0]), []).append(r)
@@ -250,7 +258,7 @@ class Run:
             rows.append(row)
             self.history[json.dumps(p, sort_keys=True)] = row
         rows.sort(key=lambda r: (r["mean_delay"], r["cost"]))
-        self.emit({"type": "round_done", "round": rid, "seconds": round(time.time() - t0, 1),
+        self.emit({"type": "round_done", "round": rid, "seconds": round(time.monotonic() - t0, 1),
                    "top": rows[:8], "rows": rows, "containers": len(self.containers), "worlds": self.total_worlds})
         return rows
 
@@ -261,11 +269,13 @@ class Run:
         self.signals = signals
         self.emit({"type": "city", "n": self.n, "edges": edges, "signals": signals, "scenario": self.sc,
                    "executor": self.ex.name, "question": self.question, "request": vars(self.request),
+                   "search_seeds": SEEDS, "holdout_seeds": HOLDOUT, "recovery": RECOVERY,
                    "dashboard": getattr(self.ex, "dashboard", None)})
-        self.emit({"type": "status", "text": "Simulating the city with and without the incident"})
         jobs = [{"scenario": self.sc, "plan": [], "seed": s, "frames": s == 0, "job_id": f"base:{s}"} for s in SEEDS]
         jobs += [{"scenario": self.sc, "plan": [], "seed": s, "job_id": f"clean:{s}", "with_incident": False} for s in SEEDS]
-        res = self._run_jobs(jobs)
+        self.emit({"type": "status", "phase": "reference", "jobs": len(jobs),
+                   "text": "Simulating the city with and without the incident"})
+        res = self._run_jobs(jobs, "reference")
         base = summarise([r for r in res if r["job_id"].startswith("base")])
         clean = summarise([r for r in res if r["job_id"].startswith("clean")])
         frames = next(r for r in res if r["job_id"] == "base:0")
@@ -273,6 +283,7 @@ class Run:
         self.base, self.clean = base, clean
         self.emit({"type": "baseline", "metrics": base, "clean": clean, "frames": frames["frames"],
                    "flows": frames["flows"], "series": frames["series"], "chain": chain,
+                   "target": recovery_target(base, clean),
                    "worlds": self.total_worlds, "containers": len(self.containers)})
 
         if self.use_llm:
@@ -298,19 +309,24 @@ class Run:
                 "partial": "No change met the recovery target. This was the best measured improvement.",
                 "cheapest": f"Lowest tested cost to remove at least {RECOVERY:.0%} of incident delay without worsening any search seed.",
             }[reason]
+        # Lock the selection before any holdout result is visible.
+        decision = {"plan": plan, "label": plan_label(plan), "cost": plan_cost(plan), "metrics": row,
+                    "headline": describe(plan), "explanation": explanation, "reason": reason}
+        self.emit({"type": "decision", **decision})
         holdout = None
         if plan:
-            self.emit({"type": "status", "text": "Checking the decision on three unseen demand patterns"})
             jobs = [{"scenario": self.sc, "plan": p, "seed": s, "job_id": f"{tag}:{s}"}
                     for tag, p in (("base", []), ("alt", plan)) for s in HOLDOUT]
-            trials = self._run_jobs(jobs)
+            self.emit({"type": "status", "phase": "validation", "jobs": len(jobs),
+                       "text": "Checking the decision on three unseen demand patterns"})
+            trials = self._run_jobs(jobs, "validation")
             holdout = {tag: summarise([r for r in trials if r["job_id"].startswith(tag)])
                        for tag in ("base", "alt")}
         rep = self.replay(plan)
-        self.emit({"type": "final", "plan": plan, "label": plan_label(plan), "cost": plan_cost(plan),
-                   "headline": describe(plan), "explanation": explanation, "reason": reason, "metrics": row,
+        self.emit({"type": "final", **decision, "render_calls": self.render_calls,
                    "baseline": self.base, "clean": self.clean, "frames": rep["frames"], "flows": rep["flows"],
                    "series": rep["series"], "holdout": holdout, "plans": len(self.history),
+                   "batch_seconds": round(self.batch_seconds, 3), "render_seconds": round(self.render_seconds, 3),
                    "seconds": round(time.monotonic() - self.started, 1),
                    "worlds": self.total_worlds, "containers": len(self.containers), "rounds": self.round})
 
@@ -322,9 +338,12 @@ class Run:
 
     def tool_result(self, rows):
         lines = [f"Baseline with incident: {self.base['mean_delay']} s. No-incident city: {self.clean['mean_delay']} s.",
-                 "plan | cost | mean delay s | worst seed s | trips/min at end | jammed %"]
+                 f"Recovery target: mean <= {recovery_target(self.base, self.clean):.2f}s and no seed worse "
+                 f"than its paired baseline {self.base['delays']}.",
+                 "plan | cost | mean delay s | seed delays s | worst seed s | trips/min at end | jammed %"]
         for r in rows:
-            lines.append(f"{r['label']} | {r['cost']:g} | {r['mean_delay']} | {r['worst_delay']} | {r['throughput_end']} | {r['jammed_end'] * 100:.0f}")
+            lines.append(f"{r['label']} | {r['cost']:g} | {r['mean_delay']} | {r['delays']} | "
+                         f"{r['worst_delay']} | {r['throughput_end']} | {r['jammed_end'] * 100:.1f}")
         return "\n".join(lines)
 
     def llm_loop(self, brief):
@@ -372,6 +391,7 @@ class Run:
         if finer:
             self.show_best(rows)
             best = rows[0]
-            self.emit({"type": "thought", "text": f"{describe(best['plan'])}: {best['mean_delay']}s average delay. "
-                       "Can a smaller adjustment keep most of that gain?"})
+            question = ("Can finer adjustments reduce the delay further?" if self.request.fastest else
+                        "Can a smaller adjustment keep most of that gain?")
+            self.emit({"type": "thought", "text": f"{describe(best['plan'])}: {best['mean_delay']}s average delay. {question}"})
             self.evaluate(finer, "Retest the two leading approaches in one-second steps")

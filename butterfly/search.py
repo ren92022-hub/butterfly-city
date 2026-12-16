@@ -2,13 +2,47 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from butterfly.city import DIRS
 
 ACTION_TYPES = ("green_shift", "offset", "cycle")
 RECOVERY = 0.85
-SECOND_UNIT = r"(?:s(?:ec(?:ond)?s?)?\b|秒)"
+SECOND_UNIT = r"(?:s(?:ec(?:ond)?s?)?(?![a-z])|秒)"
+NUMBERS = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+           "fifteen sixteen seventeen eighteen nineteen").split()
+TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+
+
+def normalise_durations(question):
+    q = unicodedata.normalize("NFKC", question).lower().replace("\u2013", "-").replace("\u2212", "-")
+    q = " ".join(q.split())
+
+    # Limit word conversion to durations: "one traffic light" isn't a one-second cap.
+    def english(match):
+        number = match[1].replace("-", " ").split()
+        if number[0] in TENS:
+            return str(10 * (TENS.index(number[0]) + 2) + (NUMBERS.index(number[1]) if len(number) > 1 else 0))
+        return str(NUMBERS.index(number[0]))
+
+    def chinese(match):
+        digits = "零一二三四五六七八九"
+        ten, sep, unit = match[1].replace("两", "二").partition("十")
+        if not sep:
+            return str(digits.index(ten))
+        return str(10 * digits.index(ten or "一") + digits.index(unit or "零"))
+
+    if re.search(r"\bhalf (?:a )?second\b|[半点百千万][零一二两三四五六七八九十\d]*\s*秒", q):
+        raise ValueError("Choose a whole number from 1 to 30 seconds.")
+    # Normalise both sides of a shared unit so 'seven or twelve seconds' is not a 12s trial.
+    words = rf"(?:{'|'.join(TENS)})(?:[ -](?:{'|'.join(NUMBERS[1:10])}))?|{'|'.join(NUMBERS)}"
+    units = r"[ -](?:(?:extra|more|fewer) )?(?:seconds?|secs?|minutes?)\b"
+    q = re.sub(rf"\b({words})(?=(?: (?:or|to|and) (?:{words}|\d+))?{units})", english, q)
+    numerals = r"[一二两三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九]"
+    q = re.sub(rf"({numerals})(?=(?:\s*(?:或|到|至)\s*(?:{numerals}|\d+))?\s*(?:秒|分钟))", chinese, q)
+    q = re.sub(r"(\d)[ -](more|extra|fewer) (seconds?|secs?)\b", r"\1 \3 \2", q)
+    return re.sub(r"(\d)-(seconds?|secs?)\b", r"\1 \2", q)
 
 
 def junction(node):
@@ -39,7 +73,7 @@ class Request:
 
     @classmethod
     def parse(cls, question, n):
-        q = question.lower().replace("\u2013", "-")
+        q = normalise_durations(question)
         places = re.findall(r"(?<![a-z0-9])([a-z])(\d+)(?![a-z0-9])", q)
         coords = re.findall(r"\[\s*(-?\d+)\s*,\s*(-?\d+)\s*\]", q)
         nodes = {(int(row) - 1, ord(col) - 97) for col, row in places}
@@ -50,42 +84,61 @@ class Request:
         if node and not all(0 <= x < n for x in node):
             raise ValueError(f"Choose a junction between A1 and {junction([n - 1, n - 1])}.")
         # A stated fixed cycle is context, not the number of seconds to move.
-        q = re.sub(rf"(?:cycle(?: length)? fixed at|周期(?:长度)?(?:保持|固定[在为]?|维持))\s*\d+\s*{SECOND_UNIT}",
-                   "fixed cycle", q)
-        amount = re.search(rf"([+-]?\d+(?:\.\d+)?)\s*{SECOND_UNIT}", q)
-        if amount and "." in amount[1]:
+        duration = rf"\d+\s*{SECOND_UNIT}"
+        q = re.sub(rf"(?:cycle(?: length)? fixed at|keep (?:the )?cycle at|周期(?:长度)?(?:保持|固定[在为]?|维持))\s*{duration}|"
+                   rf"{duration}\s*(?:cycle (?:fixed|unchanged|constant)|周期(?:保持)?不变)", " fixed cycle ", q)
+        if re.search(r"\d\s*(?:minutes?\b|mins?\b|分钟)", q):
+            raise ValueError("Specify the timing change in seconds, not minutes.")
+        q = re.sub(r"([+-])\s+(?=\d)", r"\1", q)
+        amounts = re.findall(rf"((?:[+-]|(?<![a-z0-9.]))(?:\d+(?:\.\d+)?|\.\d+))\s*{SECOND_UNIT}", q)
+        if not amounts and re.search(r"[+-]\d|(?:\bby|at most|延长|缩短|增加|减少|调整|提前|推迟|延后)\s*\d", q):
+            raise ValueError("Specify the timing change in seconds, for example +7s.")
+        if len(amounts) > 1 or re.search(r"(?<![a-z0-9])\d+\s*(?:or|to|and|或|到|至|-)\s*\d+\s*" + SECOND_UNIT, q):
+            raise ValueError("Choose one timing change per experiment.")
+        amount = amounts[0] if amounts else ""
+        if "." in amount:
             raise ValueError("Choose a whole number of seconds.")
-        limit = abs(int(amount[1])) if amount else 16
+        limit = abs(int(amount)) if amount else 16
         strict = amount and re.search(r"\bunder\b|less than|fewer than|小于|少于", q)
         if strict:
             limit -= 1
         if not 1 <= limit <= 30:
             raise ValueError("Choose a timing change from 1 to 30 seconds.")
-        ew = re.search(r"east[ -]?(?:west|bound)|westbound|\be-?w\b|东西|东向|西向", q)
-        ns = re.search(r"north[ -]?(?:south|bound)|southbound|\bn-?s\b|南北|北向|南向", q)
+        ew = re.search(r"east[ /-]?(?:west|bound)|westbound|\be[/-]?w\b|东西|东向|西向", q)
+        ns = re.search(r"north[ /-]?(?:south|bound)|southbound|\bn[/-]?s\b|南北|北向|南向", q)
+        if ew and ns:
+            raise ValueError("Select one green direction. The other direction changes automatically.")
         fixed_cycle = bool(re.search(
             r"fixed[ -]cycle|cycle(?: length)? (?:fixed|unchanged|constant|the same)|"
-            r"(?:without changing|do not change|don't change) (?:the )?cycle|"
+            r"no cycle changes?|(?:without changing|do not change|don't change) (?:the )?cycle|"
             r"周期(?:长度)?(?:保持)?(?:不变|固定)|(?:固定|不改|不改变|不调整)周期", q))
+        offset = re.search(r"offset|phase shift|(?:shift|advance|delay) (?:the )?phase|相位|偏移|提前|推迟|延后", q)
+        green = re.search(r"green|绿灯", q)
+        cycle = not fixed_cycle and re.search(r"\bcycle\b|周期", q)
+        if sum(map(bool, (green, offset, cycle))) > 1:
+            raise ValueError("Choose one change: a green split, offset or cycle.")
         action = None
-        if ew or ns:
-            action = "green_shift"
-        elif re.search(r"offset|phase shift|shift (?:the )?phase|相位|偏移", q):
+        if offset:
             action = "offset"
-        elif not fixed_cycle and re.search(r"\bcycle\b|周期", q):
+        elif cycle:
             action = "cycle"
-        elif re.search(r"green|绿灯", q):
+        elif ew or ns or green:
             action = "green_shift"
-        sign = -1 if ew else 1 if ns else 0
-        shorter = re.search(r"shorten|(?:reduce|cut) (?:the )?(?:[\w-]+ ){0,2}(?:green|cycle|offset)|less green|缩短", q)
-        if shorter or (amount and amount[1].startswith("-")):
+        sign = (-1 if ew else 1 if ns else 0) if action == "green_shift" else 0
+        shorter = re.search(r"shorten|(?:reduc(?:e|ing|tion in)|cut|decrease) (?:the )?(?:[\w-]+ ){0,2}(?:green|cycle|offset)|"
+                            r"less green|seconds? fewer|缩短|减少绿灯|绿灯\s*(?:减少|少)", q)
+        if shorter or amount.startswith("-") or (offset and re.search(r"advance|earlier|提前", q)):
             sign = -(sign or 1)
-        elif not sign and amount and amount[1].startswith("+"):
+        elif not sign and amount.startswith("+"):
             sign = 1
-        elif not sign and action == "cycle" and re.search(r"lengthen|extend|increase|延长", q):
+        elif action in ("offset", "cycle") and re.search(r"lengthen|extend|increas|later|delay (?:the )?(?:phase|offset)|延长|增加|推迟|延后", q):
             sign = 1
         bound = strict or re.search(r"at most|no more|up to|within|or less|limit|cap\b|以内|最多|不超过|不超|上限", q)
-        exact = bool(node and amount and sign and action and not bound)
+        exact = bool(node and amount and not bound)
+        if exact and (not action or (green and not (ew or ns))):
+            raise ValueError("Specify east-west green, north-south green, offset or cycle for an exact trial.")
+        if exact and not sign:
+            raise ValueError("Specify a direction (+ or -) or use 'at most' for a search.")
         fastest = bool(re.search(r"lowest delay|fastest|minimi[sz]e (?:mean )?delay|最低延误|最小延误|最快", q))
         return cls(limit, node, action, sign, fastest, exact, fixed_cycle)
 
@@ -173,6 +226,10 @@ def refine(request, rows):
     return {"sweeps": sweeps}
 
 
+def recovery_target(base, clean):
+    return base["mean_delay"] - RECOVERY * max(0, base["mean_delay"] - clean["mean_delay"])
+
+
 def recommend(request, rows, base, clean):
     best = min(rows, key=lambda row: (row["mean_delay"], row["cost"]))
     if request.exact:
@@ -181,7 +238,7 @@ def recommend(request, rows, base, clean):
         return {"plan": [], "cost": 0, **base}, "unchanged"
     if request.fastest:
         return best, "fastest"
-    target = base["mean_delay"] - RECOVERY * max(0, base["mean_delay"] - clean["mean_delay"])
+    target = recovery_target(base, clean)
     qualified = [r for r in rows if r["mean_delay"] < base["mean_delay"] and r["mean_delay"] <= target and
                  all(x <= y for x, y in zip(r["delays"], base["delays"]))]
     if not qualified:

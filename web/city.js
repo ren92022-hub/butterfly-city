@@ -203,9 +203,9 @@ export class CityView {
     }
   }
 
-  reset() {
+  reset(city = this.city) {
     this.zoom = 1;
-    const [row, col] = this.city?.scenario.incident.node ?? [5, 5];
+    const [row, col] = city?.scenario.incident.node ?? [5, 5];
     this.cx = col; this.cy = row;
   }
 
@@ -276,7 +276,8 @@ export class CityView {
       const pin = map.querySelector('.pin');
       const [r, c] = data?.plan?.[0]?.node ?? sc.incident.node;
       const [x, y] = this.project(c, r);
-      pin.hidden = !data || time < sc.incident.start;
+      const cleared = sc.incident.end < sc.duration && time >= sc.incident.end;
+      pin.hidden = !data || time < sc.incident.start || (cleared && !data.plan?.length);
       pin.style.left = `${x}px`; pin.style.top = `${y}px`;
     }
   }

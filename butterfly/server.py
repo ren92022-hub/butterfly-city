@@ -5,12 +5,13 @@ import asyncio
 import json
 import os
 import threading
+import time
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from butterfly.agent import Run
 from butterfly.city import DEFAULT_SCENARIO, build_network
@@ -34,6 +35,22 @@ class Experiment(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     executor: Literal["auto", "local", "modal"] = "auto"
     planner: Literal["auto", "adaptive", "claude"] = "auto"
+    incident_node: tuple[StrictInt, StrictInt] | None = None
+    clear_after_minutes: StrictInt | None = Field(default=None, ge=1)
+
+    def scenario(self):
+        sc = DEFAULT_SCENARIO
+        inc = dict(sc["incident"])
+        if self.incident_node is not None:
+            row, col = self.incident_node
+            if not (0 <= row < sc["n"] and 0 < col < sc["n"]):
+                raise ValueError("Select a junction with an eastbound approach (B1 to L12).")
+            inc["node"] = [row, col]
+        if self.clear_after_minutes is not None:
+            inc["end"] = inc["start"] + self.clear_after_minutes * 60
+            if inc["end"] > sc["duration"]:
+                raise ValueError("The incident must end within the simulation.")
+        return {**sc, "incident": inc}
 
 
 @api.post("/api/run")
@@ -42,10 +59,11 @@ async def run(experiment: Experiment):
     if not question:
         raise HTTPException(422, "Ask a traffic question first.")
     try:
-        n = DEFAULT_SCENARIO["n"]
+        scenario = experiment.scenario()
+        n = scenario["n"]
         request = Request.parse(question, n)
         if request.exact:
-            _, _, signals = build_network(DEFAULT_SCENARIO)
+            _, _, signals = build_network(scenario)
             row, col = request.node
             if not request.accepts(request.trial_action(), signals[row * n + col]):
                 raise ValueError("Choose a smaller change. Both directions need at least 8 seconds of green.")
@@ -56,7 +74,7 @@ async def run(experiment: Experiment):
         executor = default_mode()
     if executor == "modal" and not modal_configured():
         raise HTTPException(409, "Sign in with the Modal CLI, then restart the server.")
-    use_llm = planner == "claude" or (planner == "auto" and bool(os.getenv("ANTHROPIC_API_KEY")))
+    use_llm = not request.exact and (planner == "claude" or (planner == "auto" and bool(os.getenv("ANTHROPIC_API_KEY"))))
     if use_llm and not os.getenv("ANTHROPIC_API_KEY"):
         raise HTTPException(409, "Set ANTHROPIC_API_KEY or select the adaptive planner.")
     if not active.acquire(blocking=False):
@@ -64,16 +82,32 @@ async def run(experiment: Experiment):
     loop = asyncio.get_running_loop()
     q = asyncio.Queue()
     cancelled = threading.Event()
+    final = None
 
     def emit(event):
+        nonlocal final
         if cancelled.is_set():
             raise InterruptedError
-        loop.call_soon_threadsafe(q.put_nowait, event)
+        if event["type"] == "final":
+            # Publish only after shutdown, so total wall time includes teardown.
+            final = event
+        else:
+            loop.call_soon_threadsafe(q.put_nowait, event)
 
     def work():
         try:
+            start = time.monotonic()
             with get_executor(executor) as engine:
-                Run(engine, emit, question, use_llm=use_llm, request=request).go()
+                startup = time.monotonic() - start
+                observer = asyncio.run_coroutine_threadsafe(engine.observe(emit), loop) if executor == "modal" else None
+                try:
+                    Run(engine, emit, question, scenario=scenario, use_llm=use_llm, request=request).go()
+                finally:
+                    if observer:
+                        observer.cancel()
+            if final is not None:
+                final.update(startup_seconds=round(startup, 3), total_seconds=round(time.monotonic() - start, 3))
+                loop.call_soon_threadsafe(q.put_nowait, final)
         except InterruptedError:
             pass
         except ValueError as exc:

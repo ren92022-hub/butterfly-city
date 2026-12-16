@@ -1,3 +1,4 @@
+import csv
 import gzip
 import json
 import unittest
@@ -94,8 +95,31 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual([plan_cost(p) for p in choices], [3, 1.5, 3])
 
     def test_negative_duration_shortens_the_named_direction(self):
-        for question in ("Reduce the east-west green at F6 by 7s", "F6 东西向绿灯 -7 秒"):
+        for question in ("Reduce the east-west green at F6 by 7s", "F6 东西向绿灯 -7 秒",
+                         "F6 东西向绿灯减少七秒", "F6 东西向绿灯少七秒"):
             self.assertEqual(Request.parse(question, 12), Request(7, (5, 5), "green_shift", 1, exact=True))
+
+    def test_spoken_durations_and_offset_direction(self):
+        for question, kind, delta in [
+            ("Give F6 seven more seconds of east-west green", "green_shift", -7),
+            ("F6 东西向绿灯延长七秒能减少拥堵吗？", "green_shift", -7),
+            ("保持70秒周期不变，F6东西向绿灯延长十二秒", "green_shift", -12),
+            ("Try a 7-second reduction in east-west green at F6", "green_shift", 7),
+            ("Increase the offset by 3 seconds at F6", "offset", 3),
+            ("Advance the phase at F6 by four seconds", "offset", -4),
+            ("F6 的相位提前 3 秒", "offset", -3),
+            ("F6 相位推迟两秒", "offset", 2),
+            ("Delay the offset at F6 by 3s", "offset", 3),
+            ("F6 路口提前三秒", "offset", -3),
+            ("Give east-west traffic at F6 seven seconds less green", "green_shift", 7),
+            ("Shorten the cycle at F6 by three seconds", "cycle", -3),
+        ]:
+            with self.subTest(question=question):
+                request = Request.parse(question, 12)
+                self.assertTrue(request.exact)
+                self.assertEqual(request.trial_action(), {"type": kind, "node": [5, 5], "delta": delta})
+        self.assertEqual(Request.parse("At most twelve seconds", 12).limit, 12)
+        self.assertTrue(Request.parse("No cycle changes, green only at F6", 12).fixed_cycle)
 
     def test_model_cannot_expand_duplicates_multiple_signals_or_overspend(self):
         _, _, signals = build_network(DEFAULT_SCENARIO)
@@ -138,6 +162,7 @@ class PlannerTests(unittest.TestCase):
         replies = [
             answer("finish", {"plan": green(12)}),
             answer("run_parallel_worlds", {"plans": [green(4), green(8)], "hypothesis": "Two green splits"}),
+            answer("run_parallel_worlds", {"plans": [green(5)], "hypothesis": "Try a smaller split"}),
             answer("finish", {"plan": green(30), "explanation": "Untested recommendation"}),
         ]
         events = []
@@ -146,12 +171,55 @@ class PlannerTests(unittest.TestCase):
             Run(SimpleNamespace(run=execute, name="local"), events.append, "Find the cheapest change",
                 scenario={"duration": 320, "fleet": 150}, use_llm=True).go()
         final = events[-1]
-        self.assertEqual(final["plans"], 2)
-        self.assertIn(final["plan"], [[], green(4), green(8)])
+        self.assertEqual(final["plans"], 3)
+        self.assertEqual(final["rounds"], 2)
+        self.assertIn(final["plan"], [[], green(4), green(8), green(5)])
         self.assertNotIn("Untested", final["explanation"])
+        first = next(ev for ev in events if ev["type"] == "round_done")
+        feedback = client.return_value.messages.create.call_args.kwargs["messages"]
+        table = next(msg["content"][0]["content"] for msg in feedback if msg["role"] == "user"
+                     and isinstance(msg["content"], list) and not msg["content"][0].get("is_error"))
+        self.assertIn(str(first["rows"][0]["delays"]), table)
+        self.assertIn("target", table.lower())
 
 
 class ReplayTests(unittest.TestCase):
+    def test_published_trace_joins_every_modal_return_to_its_plan_and_seed(self):
+        root = Path(__file__).resolve().parents[1]
+        with gzip.open(root / "web" / "replay.json.gz") as f:
+            events = json.load(f)
+        city, result = events[0], events[-1]
+        self.assertEqual(city["executor"], "modal")
+        benchmark = city["benchmark"]
+        self.assertEqual(city["dashboard"], "https://modal.com/id/" + benchmark["app_id"])
+        self.assertEqual(benchmark["function_calls"], result["worlds"] + result["render_calls"])
+        self.assertEqual(benchmark["local"]["worlds"], result["worlds"])
+        self.assertEqual(benchmark["local"]["commit"], benchmark["commit"])
+        batches = [e for e in events if e["type"] == "round_start"]
+        rows = [{r["label"]: r for r in e["rows"]} for e in events if e["type"] == "round_done"]
+        jobs = [e for e in events if e["type"] == "world"]
+        self.assertEqual([b["worlds"] for b in batches], [240, 84])
+        self.assertEqual(len({(j["round"], j["job_id"]) for j in jobs}), 324)
+        self.assertEqual(len({j["worker"] for j in jobs}), result["containers"])
+        with (root / "docs" / "modal-returns.csv").open() as f:
+            public = list(csv.DictReader(f))
+        with (root / "docs" / "modal-containers.csv").open() as f:
+            containers = list(csv.DictReader(f))
+        self.assertEqual(len(containers), benchmark["container_records"])
+        self.assertEqual(sum(int(c["inputs"]) for c in containers), benchmark["function_calls"])
+        aliases = {c["worker_alias"] for c in containers if int(c["inputs"])}
+        self.assertEqual(aliases, {r["worker_alias"] for r in public})
+        for idx, (job, receipt) in enumerate(zip(jobs, public, strict=True)):
+            rnd = job["round"] - 1
+            plan, seed = map(int, job["job_id"].split(":"))
+            row = rows[rnd][batches[rnd]["labels"][plan]]
+            self.assertEqual(job["worlds"], 7 + idx)
+            self.assertEqual(row["plan"], [batches[rnd]["actions"][plan]])
+            self.assertEqual(row["delays"][seed], job["delay"])
+            self.assertEqual(receipt["worker_alias"], f"C{job['worker']:02d}")
+            self.assertEqual((int(receipt["round"]), receipt["job_id"], float(receipt["delay_s"])),
+                             (job["round"], job["job_id"], job["delay"]))
+
     def test_recording_matches_fresh_simulations_and_trial_count(self):
         path = Path(__file__).resolve().parents[1] / "web" / "replay.json.gz"
         with gzip.open(path) as f:

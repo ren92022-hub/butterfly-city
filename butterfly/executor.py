@@ -1,14 +1,20 @@
-"""Runs batches of parallel worlds, on Modal when available, otherwise in local processes."""
+"""Run the same simulation locally, in a temporary Modal app, or on a deployment."""
 from __future__ import annotations
 
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import contextmanager
+
+import modal
+
+from butterfly.city import simulate
+
+workers = modal.App("butterfly-city")
+image = modal.Image.debian_slim(python_version="3.12").add_local_python_source("butterfly")
 
 
-def _local_job(job):
-    from butterfly.city import simulate
-
+def _job(job):
     t0 = time.time()
     res = simulate(job.get("scenario"), plan=job.get("plan"), seed=job.get("seed", 0),
                    return_frames=job.get("frames", False),
@@ -16,18 +22,23 @@ def _local_job(job):
     if not job.get("frames"):
         res.pop("series", None)
     res["job_id"] = job.get("job_id")
-    res["container"] = f"local-{os.getpid()}"
+    res["container"] = os.environ.get("MODAL_TASK_ID", f"local-{os.getpid()}")
     res["sim_seconds"] = round(time.time() - t0, 3)
     return res
+
+
+@workers.function(image=image, cpu=1, max_containers=32, scaledown_window=10, timeout=60)
+def simulate_world(job: dict) -> dict:
+    """One intervention and one demand seed. No model credentials on workers."""
+    return _job(job)
 
 
 class ModalExecutor:
     name = "modal"
 
-    def __init__(self):
-        import modal
-
-        self.fn = modal.Function.from_name("butterfly-city", "simulate_world")
+    def __init__(self, fn, dashboard=None):
+        self.fn = fn
+        self.dashboard = dashboard
 
     def run(self, jobs):
         yield from self.fn.map(jobs, order_outputs=False)
@@ -36,16 +47,40 @@ class ModalExecutor:
 class LocalExecutor:
     name = "local"
 
+    def __init__(self, pool):
+        self.pool = pool
+
     def run(self, jobs):
-        with ProcessPoolExecutor(max_workers=os.cpu_count()) as pool:
-            for fut in as_completed([pool.submit(_local_job, j) for j in jobs]):
+        futures = [self.pool.submit(_job, job) for job in jobs]
+        try:
+            for fut in as_completed(futures):
                 yield fut.result()
+        finally:
+            for fut in futures:
+                fut.cancel()
 
 
-def get_executor():
-    mode = os.environ.get("BUTTERFLY_EXECUTOR", "auto")
-    has_modal = (os.environ.get("MODAL_TASK_ID") or os.environ.get("MODAL_TOKEN_ID")
-                 or os.path.exists(os.path.expanduser("~/.modal.toml")))
-    if mode == "modal" or (mode == "auto" and has_modal):
-        return ModalExecutor()
-    return LocalExecutor()
+def default_mode():
+    if os.environ.get("MODAL_TASK_ID") or os.environ.get("BUTTERFLY_EXECUTOR") == "modal":
+        return "modal"
+    return "local"
+
+
+def modal_configured():
+    return bool(os.environ.get("MODAL_TASK_ID")
+                or (os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET"))
+                or os.path.isfile(os.path.expanduser(os.getenv("MODAL_CONFIG_PATH", "~/.modal.toml"))))
+
+
+@contextmanager
+def get_executor(mode="auto"):
+    if mode == "auto":
+        mode = default_mode()
+    if mode == "local":
+        with ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+            yield LocalExecutor(pool)
+    elif os.environ.get("MODAL_TASK_ID"):
+        yield ModalExecutor(modal.Function.from_name("butterfly-city", "simulate_world"))
+    else:
+        with workers.run():
+            yield ModalExecutor(simulate_world, workers.get_dashboard_url())

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import random
 from collections import deque
+from itertools import accumulate
 
 DIRS = {"N": (-1, 0), "S": (1, 0), "E": (0, 1), "W": (0, -1)}
 
@@ -118,7 +119,7 @@ def simulate(scenario=None, plan=None, seed=0, return_frames=False, with_inciden
     T = sc["duration"]
     fft = sc["free_flow_time"]
     edges, edge_index, base_signals = build_network(sc)
-    signals = apply_plan(base_signals, plan, n)
+    changed = apply_plan(base_signals, plan, n)
     E = len(edges)
     rng = random.Random(1000 + seed)
 
@@ -130,10 +131,11 @@ def simulate(scenario=None, plan=None, seed=0, return_frames=False, with_inciden
         dist = abs(r - dr0) + abs(c - dc0)
         weights.append(1.0 + sc["downtown_pull"] * max(0, 8 - dist))
     node_ids = list(range(nodes))
+    cum_weights = list(accumulate(weights))
 
-    incoming = [[] for _ in range(nodes)]
+    incoming = [([], []) for _ in range(nodes)]
     for i, e in enumerate(edges):
-        incoming[e["v"]].append(i)
+        incoming[e["v"]][e["dir"] in "NS"].append(i)
 
     headway = [sc["headway"] / e["lanes"] for e in edges]
     inc = sc.get("incident") if with_incident else None
@@ -152,81 +154,76 @@ def simulate(scenario=None, plan=None, seed=0, return_frames=False, with_inciden
     car_path = [None] * fleet
     car_step = [0] * fleet
     car_start = [0] * fleet
-    car_ff = [0] * fleet
     # departure schedule: bucket by second
     departures = {}
     for cid in range(fleet):
         t0 = int(rng.expovariate(1.0 / sc["mean_dwell"]))
         departures.setdefault(t0, []).append(cid)
+    # Retiming a signal changes arrival order, not which driver draws which trip.
+    drivers = [random.Random(rng.getrandbits(64)) for _ in range(fleet)]
     waiting = [deque() for _ in range(nodes)]
 
     completed = 0
+    before_tail = 0
     total_trip_time = 0
     total_delay = 0.0
     crossings = [0] * E
     full_time = [0] * E
     first_full = [-1] * E
     frames = []
+    flows = []
     series = []
     fe = sc["frame_every"]
 
     def new_trip(cid, t):
         src = car_pos[cid]
         dst = src
+        driver = drivers[cid]
         while dst == src:
-            dst = rng.choices(node_ids, weights)[0]
-        p = _route(rng, n, src, dst)
+            dst = driver.choices(node_ids, cum_weights=cum_weights)[0]
+        p = _route(driver, n, src, dst)
         car_path[cid] = [edge_index[(p[i], p[i + 1])] for i in range(len(p) - 1)]
         car_step[cid] = 0
         car_start[cid] = t
-        car_ff[cid] = fft * len(car_path[cid])
         waiting[src].append(cid)
 
     for t in range(T):
+        if t == T - 300:
+            before_tail = completed
         for cid in departures.pop(t, ()):
             new_trip(cid, t)
 
-        # signalised discharge
-        for v in range(nodes):
-            s = signals[v]
+        signals = base_signals if inc and t < inc["start"] else changed
+        for v, s in enumerate(signals):
             ns_green = ((t - s["offset"]) % s["cycle"]) < s["g_ns"]
-            for ei in incoming[v]:
+            for ei in incoming[v][ns_green]:
                 q = queues[ei]
-                if not q:
+                if not q or q[0][0] > t or next_release[ei] > t:
                     continue
-                d = edges[ei]["dir"]
-                if (d in "NS") != ns_green:
-                    continue
+                ready, cid = q[0]
+                path = car_path[cid]
+                k = car_step[cid] + 1
+                if k < len(path):
+                    ne = path[k]
+                    if len(queues[ne]) >= caps[ne]:
+                        continue
+                    car_step[cid] = k
+                    queues[ne].append((t + fft, cid))
+                else:
+                    completed += 1
+                    total_trip_time += t - car_start[cid]
+                    car_pos[cid] = v
+                    car_path[cid] = None
+                    dw = t + 1 + int(drivers[cid].expovariate(1.0 / sc["mean_dwell"]))
+                    if dw < T:
+                        departures.setdefault(dw, []).append(cid)
+                q.popleft()
+                total_delay += t - ready
+                crossings[ei] += 1
                 hw = headway[ei]
                 if ei == inc_edge and inc["start"] <= t < inc["end"]:
                     hw = hw / inc["capacity_factor"]
-                while q and next_release[ei] <= t:
-                    ready, cid = q[0]
-                    if ready > t:
-                        break
-                    path = car_path[cid]
-                    k = car_step[cid] + 1
-                    if k >= len(path):
-                        q.popleft()
-                        crossings[ei] += 1
-                        completed += 1
-                        tt = t - car_start[cid]
-                        total_trip_time += tt
-                        total_delay += tt - car_ff[cid]
-                        car_pos[cid] = v
-                        car_path[cid] = None
-                        dw = t + 1 + int(rng.expovariate(1.0 / sc["mean_dwell"]))
-                        if dw < T:
-                            departures.setdefault(dw, []).append(cid)
-                    else:
-                        ne = path[k]
-                        if len(queues[ne]) >= caps[ne]:
-                            break
-                        q.popleft()
-                        crossings[ei] += 1
-                        car_step[cid] = k
-                        queues[ne].append((t + fft, cid))
-                    next_release[ei] = max(next_release[ei], t - 1) + hw
+                next_release[ei] = t + hw
 
         # cars entering the network from kerbside
         for v in range(nodes):
@@ -237,33 +234,34 @@ def simulate(scenario=None, plan=None, seed=0, return_frames=False, with_inciden
             e0 = car_path[cid][0]
             if len(queues[e0]) < caps[e0]:
                 w.popleft()
+                total_delay += t - car_start[cid]
                 queues[e0].append((t + fft, cid))
 
-        for ei in range(E):
-            if len(queues[ei]) >= caps[ei]:
-                full_time[ei] += 1
-                if first_full[ei] < 0:
-                    first_full[ei] = t
+        if return_frames:
+            for ei in range(E):
+                if len(queues[ei]) >= caps[ei]:
+                    full_time[ei] += 1
+                    if first_full[ei] < 0:
+                        first_full[ei] = t
 
-        if t % fe == 0:
+        if t % fe == 0 or t == T - 1:
             occ = [len(q) for q in queues]
             jammed = sum(1 for i in range(E) if occ[i] >= 0.9 * caps[i])
             series.append({"t": t, "on_road": sum(occ), "jammed": jammed,
                            "waiting": sum(len(w) for w in waiting), "completed": completed})
             if return_frames:
                 frames.append(occ)
+                flows.append(crossings.copy())
 
-    # delay accrued by unfinished trips
-    unfinished = 0
-    for cid in range(fleet):
-        if car_path[cid] is not None:
-            unfinished += 1
-            total_delay += max(0, (T - car_start[cid]) - car_ff[cid] * (car_step[cid] + 1) / len(car_path[cid]))
+    # Completed legs were charged at discharge. Count only residual queueing,
+    # including vehicles still waiting at the kerb, not time in free motion.
+    unfinished = sum(map(len, queues)) + sum(map(len, waiting))
+    total_delay += sum(max(0, T - ready) for q in queues for ready, _ in q)
+    total_delay += sum(T - car_start[cid] for w in waiting for cid in w)
 
     trips = completed + unfinished
     last = series[-1]
-    tail = series[-max(1, 300 // fe):]
-    tail_rate = (tail[-1]["completed"] - tail[0]["completed"]) / max(1, tail[-1]["t"] - tail[0]["t"]) * 60
+    tail_rate = (completed - before_tail) * 60 / min(300, T)
     result = {
         "seed": seed,
         "completed_trips": completed,
@@ -279,6 +277,7 @@ def simulate(scenario=None, plan=None, seed=0, return_frames=False, with_inciden
     }
     if return_frames:
         result["frames"] = frames
+        result["flows"] = flows
         result["edge_stats"] = [{"crossings": crossings[i], "full_time": full_time[i],
                                  "first_full": first_full[i]} for i in range(E)]
     return result

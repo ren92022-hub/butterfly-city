@@ -5,37 +5,41 @@ import json
 import os
 import time
 
-from butterfly.city import DEFAULT_SCENARIO, DIRS, build_network, plan_cost
+import anthropic
+
+from butterfly.city import DEFAULT_SCENARIO, build_network, plan_cost
+from butterfly.search import ACTION_TYPES, RECOVERY, Request, describe, probes, recommend, refine, spillback
 
 SEEDS = [0, 1, 2]
+HOLDOUT = [3, 4, 5]
 MAX_PLANS_PER_ROUND = 140
 MAX_ROUNDS = 5
-ACTION_TYPES = ("green_shift", "offset", "cycle")
 
 SYSTEM = """You are a traffic engineer agent in charge of a simulated city that is sliding into gridlock.
 You cannot remove the incident. You can only retime traffic signals. Find the SMALLEST change that saves the city.
 
-Coordinates are [row, col], row 0 is the north edge, col 0 the west edge.
+Coordinates are [row, col], row 0 is the north edge, col 0 the west edge. A1 is [0,0], B1 is [0,1].
 Each signal has a cycle (s), g_ns (seconds of green for north-south traffic, the rest is east-west green) and an offset.
 Atomic actions:
 - green_shift: delta seconds moved to north-south green (negative = more east-west green). Cost = |delta|.
 - offset: shift the cycle start by delta seconds. Cost = 0.5 * |delta|.
 - cycle: lengthen (+) or shorten (-) the cycle by delta seconds, keeping the split. Cost = |delta|.
-A plan is 1 to 3 atomic actions. Plan cost is the sum.
+A plan is exactly ONE action at ONE signal. The shortest possible green is 8s.
 
 You have no simulator in your head. Every claim must come from run_parallel_worlds, which executes each plan as
-separate full-city simulations (one per demand seed) in parallel containers on Modal. Use it generously: test
+separate full-city simulations (one per demand seed) on the selected executor. Use it generously: test
 80 to 140 plans per round, using `sweeps` to cover many intersections and deltas compactly.
 Work in rounds: (1) broad sweep around the incident and upstream of it, (2) narrow in on what worked and probe
-smaller deltas to find the cheapest change that still works, (3) check robustness or combinations if useful.
+smaller deltas to find the cheapest change that still works, (3) check alternatives if useful.
 The traffic system is chaotic, so prefer plans whose worst seed is also good, and distrust isolated lucky results.
-Before each tool call, write two or three sentences on what you learned and what you will test next.
-When you are confident, call finish with the cheapest plan that brings mean delay close to the no-incident city."""
+Before each tool call, report a short public summary of the measurement and next experiment.
+When you are confident, call finish with a tested plan. Unless asked otherwise aim to remove 85% of
+incident-induced delay at the lowest cost, without making any demand seed worse than baseline."""
 
 TOOLS = [
     {
         "name": "run_parallel_worlds",
-        "description": "Simulate many intervention plans in parallel on Modal. Each plan runs once per demand seed. "
+        "description": "Simulate many intervention plans in parallel. Each plan runs once per demand seed. "
                        "Returns mean and worst-seed delay per plan, sorted best first.",
         "input_schema": {
             "type": "object",
@@ -56,9 +60,11 @@ TOOLS = [
                 },
                 "plans": {
                     "type": "array",
-                    "description": "Explicit plans, each a list of 1-3 atomic actions.",
+                    "description": "Explicit plans, each a list containing one atomic action.",
                     "items": {
                         "type": "array",
+                        "minItems": 1,
+                        "maxItems": 1,
                         "items": {
                             "type": "object",
                             "properties": {
@@ -101,39 +107,49 @@ def plan_label(plan):
 
 
 def _clean_plan(raw, n):
-    plan = []
-    for a in (raw or [])[:3]:
-        node = [int(a["node"][0]), int(a["node"][1])]
-        if a.get("type") not in ACTION_TYPES or not (0 <= node[0] < n and 0 <= node[1] < n):
-            continue
-        delta = max(-40, min(40, int(a["delta"])))
-        if delta:
-            plan.append({"type": a["type"], "node": node, "delta": delta})
-    return plan
+    if not isinstance(raw, list) or len(raw) != 1 or not isinstance(raw[0], dict):
+        return []
+    a = raw[0]
+    node = a.get("node")
+    if not isinstance(node, (list, tuple)) or len(node) != 2 or not all(type(i) is int and 0 <= i < n for i in node):
+        return []
+    if a.get("type") not in ACTION_TYPES or type(a.get("delta")) is not int or not a["delta"]:
+        return []
+    return [{"type": a["type"], "node": list(node), "delta": a["delta"]}]
 
 
-def expand_plans(args, n):
-    plans, seen = [], set()
+def expand_plans(args, n, request, signals, history):
+    plans, seen = [], set(history)
 
     def add(p):
         p = _clean_plan(p, n)
+        if not p:
+            return
+        r, c = p[0]["node"]
+        if not request.accepts(p[0], signals[r * n + c]):
+            return
         key = json.dumps(p, sort_keys=True)
-        if p and key not in seen and len(plans) < MAX_PLANS_PER_ROUND:
+        if key not in seen and len(plans) < MAX_PLANS_PER_ROUND:
             seen.add(key)
             plans.append(p)
 
     for p in args.get("plans") or []:
         add(p)
     for sw in args.get("sweeps") or []:
-        for node in sw.get("nodes") or []:
-            for d in sw.get("deltas") or []:
-                add([{"type": sw["type"], "node": node, "delta": d}])
+        if not isinstance(sw, dict) or not all(isinstance(sw.get(k), list) for k in ("nodes", "deltas")):
+            continue
+        for node in sw["nodes"]:
+            for d in sw["deltas"]:
+                if len(plans) == MAX_PLANS_PER_ROUND:
+                    return plans
+                add([{"type": sw.get("type"), "node": node, "delta": d}])
     return plans
 
 
 def summarise(results):
-    delays = [r["mean_delay"] for r in results]
+    delays = [r["mean_delay"] for r in sorted(results, key=lambda x: x["seed"])]
     return {
+        "delays": delays,
         "mean_delay": round(sum(delays) / len(delays), 1),
         "worst_delay": max(delays),
         "throughput_end": round(sum(r["throughput_last5min_per_min"] for r in results) / len(results), 1),
@@ -173,17 +189,20 @@ def city_brief(sc, baseline_frames, clean, base):
 
 
 class Run:
-    def __init__(self, executor, emit, question, scenario=None):
+    def __init__(self, executor, emit, question, scenario=None, use_llm=False, request=None):
         self.ex = executor
         self.emit = emit
         self.question = question
         self.sc = dict(DEFAULT_SCENARIO)
         self.sc.update(scenario or {})
         self.n = self.sc["n"]
+        self.request = request or Request.parse(question, self.n)
+        self.use_llm = use_llm and not self.request.exact
         self.round = 0
         self.total_worlds = 0
         self.containers = set()
         self.history = {}
+        self.preview = None
 
     # ---- execution -------------------------------------------------------
     def _run_jobs(self, jobs, round_id=None):
@@ -199,9 +218,17 @@ class Run:
         return out
 
     def replay(self, plan, with_incident=True):
+        if self.preview and plan == self.preview["plan"]:
+            return self.preview
         job = {"scenario": self.sc, "plan": plan, "seed": 0, "frames": True, "job_id": "replay",
                "with_incident": with_incident}
-        return self._run_jobs([job])[0]
+        # Rendering the same world again is not an additional experiment.
+        self.preview, = self.ex.run([job])
+        self.preview["plan"] = plan
+        return self.preview
+
+    def expand(self, args):
+        return expand_plans(args, self.n, self.request, self.signals, self.history)
 
     def evaluate(self, plans, hypothesis):
         self.round += 1
@@ -222,52 +249,76 @@ class Run:
             row = {"plan": p, "label": plan_label(p), "cost": plan_cost(p), **s}
             rows.append(row)
             self.history[json.dumps(p, sort_keys=True)] = row
-        rows.sort(key=lambda r: r["mean_delay"])
+        rows.sort(key=lambda r: (r["mean_delay"], r["cost"]))
         self.emit({"type": "round_done", "round": rid, "seconds": round(time.time() - t0, 1),
-                   "top": rows[:8], "containers": len(self.containers), "worlds": self.total_worlds})
+                   "top": rows[:8], "rows": rows, "containers": len(self.containers), "worlds": self.total_worlds})
         return rows
 
     # ---- main loop -------------------------------------------------------
     def go(self):
+        self.started = time.monotonic()
         edges, _, signals = build_network(self.sc)
+        self.signals = signals
         self.emit({"type": "city", "n": self.n, "edges": edges, "signals": signals, "scenario": self.sc,
-                   "executor": self.ex.name, "question": self.question})
+                   "executor": self.ex.name, "question": self.question, "request": vars(self.request),
+                   "dashboard": getattr(self.ex, "dashboard", None)})
         self.emit({"type": "status", "text": "Simulating the city with and without the incident"})
-        jobs = [{"scenario": self.sc, "plan": [], "seed": s, "job_id": f"base:{s}"} for s in SEEDS]
+        jobs = [{"scenario": self.sc, "plan": [], "seed": s, "frames": s == 0, "job_id": f"base:{s}"} for s in SEEDS]
         jobs += [{"scenario": self.sc, "plan": [], "seed": s, "job_id": f"clean:{s}", "with_incident": False} for s in SEEDS]
-        jobs.append({"scenario": self.sc, "plan": [], "seed": 0, "frames": True, "job_id": "frames"})
         res = self._run_jobs(jobs)
         base = summarise([r for r in res if r["job_id"].startswith("base")])
         clean = summarise([r for r in res if r["job_id"].startswith("clean")])
-        frames = next(r for r in res if r["job_id"] == "frames")
+        frames = next(r for r in res if r["job_id"] == "base:0")
+        chain = spillback(self.sc, edges, frames["edge_stats"])
         self.base, self.clean = base, clean
         self.emit({"type": "baseline", "metrics": base, "clean": clean, "frames": frames["frames"],
-                   "series": frames["series"]})
-        brief = city_brief(self.sc, frames, clean, base)
+                   "flows": frames["flows"], "series": frames["series"], "chain": chain,
+                   "worlds": self.total_worlds, "containers": len(self.containers)})
 
-        if os.environ.get("ANTHROPIC_API_KEY"):
+        if self.use_llm:
+            brief = city_brief(self.sc, frames, clean, base)
+            brief += f"\nConstraints (inclusive cap, zero-based node): {vars(self.request)}"
             final = self.llm_loop(brief)
         else:
-            final = self.scripted_loop()
+            final = self.adaptive_loop(edges, chain)
         self.finish(final)
 
     def finish(self, final):
-        plan = _clean_plan(final["plan"], self.n)
-        key = json.dumps(plan, sort_keys=True)
-        row = self.history.get(key)
-        if row is None:
-            row = self.evaluate([plan], "Verifying the final plan")[0]
+        if not self.history:
+            raise ValueError("No feasible single-signal change. Try a smaller change or another junction.")
+        row, reason = recommend(self.request, self.history.values(), self.base, self.clean)
+        plan = row["plan"]
+        # Keep the model's rationale only if it describes the measured winner.
+        explanation = final.get("explanation") if final and plan == final.get("plan") else None
+        if not explanation:
+            explanation = {
+                "trial": "This is the requested test, not an optimised recommendation.",
+                "unchanged": "None of the tested changes improved mean delay.",
+                "fastest": "This gave the lowest mean delay in the search.",
+                "partial": "No change met the recovery target. This was the best measured improvement.",
+                "cheapest": f"Lowest tested cost to remove at least {RECOVERY:.0%} of incident delay without worsening any search seed.",
+            }[reason]
+        holdout = None
+        if plan:
+            self.emit({"type": "status", "text": "Checking the decision on three unseen demand patterns"})
+            jobs = [{"scenario": self.sc, "plan": p, "seed": s, "job_id": f"{tag}:{s}"}
+                    for tag, p in (("base", []), ("alt", plan)) for s in HOLDOUT]
+            trials = self._run_jobs(jobs)
+            holdout = {tag: summarise([r for r in trials if r["job_id"].startswith(tag)])
+                       for tag in ("base", "alt")}
         rep = self.replay(plan)
         self.emit({"type": "final", "plan": plan, "label": plan_label(plan), "cost": plan_cost(plan),
-                   "headline": final["headline"], "explanation": final["explanation"], "metrics": row,
-                   "baseline": self.base, "clean": self.clean, "frames": rep["frames"], "series": rep["series"],
+                   "headline": describe(plan), "explanation": explanation, "reason": reason, "metrics": row,
+                   "baseline": self.base, "clean": self.clean, "frames": rep["frames"], "flows": rep["flows"],
+                   "series": rep["series"], "holdout": holdout, "plans": len(self.history),
+                   "seconds": round(time.monotonic() - self.started, 1),
                    "worlds": self.total_worlds, "containers": len(self.containers), "rounds": self.round})
 
     def show_best(self, rows):
         best = rows[0]
         rep = self.replay(best["plan"])
         self.emit({"type": "candidate", "plan": best["plan"], "label": best["label"], "metrics": best,
-                   "frames": rep["frames"], "series": rep["series"]})
+                   "frames": rep["frames"], "flows": rep["flows"], "series": rep["series"]})
 
     def tool_result(self, rows):
         lines = [f"Baseline with incident: {self.base['mean_delay']} s. No-incident city: {self.clean['mean_delay']} s.",
@@ -277,9 +328,7 @@ class Run:
         return "\n".join(lines)
 
     def llm_loop(self, brief):
-        import anthropic
-
-        client = anthropic.Anthropic()
+        client = anthropic.Anthropic(timeout=60, max_retries=1)
         model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5")
         self.emit({"type": "planner", "kind": "llm", "model": model})
         messages = [{"role": "user", "content": f"Operator request: {self.question}\n\n{brief}"}]
@@ -295,12 +344,12 @@ class Run:
                 if block.type == "text" and block.text.strip():
                     self.emit({"type": "thought", "text": block.text.strip()})
                 elif block.type == "tool_use":
-                    if block.name == "finish":
+                    if block.name == "finish" and self.history:
                         return block.input
-                    plans = expand_plans(block.input, self.n)
+                    plans = self.expand(block.input) if block.name == "run_parallel_worlds" and self.round < MAX_ROUNDS else []
                     if not plans:
                         results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
-                                        "content": "No valid plans. Provide sweeps or plans."})
+                                        "content": "Run new feasible single-action plans before finishing. Respect the constraints."})
                         continue
                     rows = self.evaluate(plans, block.input.get("hypothesis", ""))
                     best_rows = sorted(best_rows + rows, key=lambda r: r["mean_delay"])[:5]
@@ -310,27 +359,19 @@ class Run:
                 messages.append({"role": "user", "content": "Use run_parallel_worlds to test plans, or call finish."})
             else:
                 messages.append({"role": "user", "content": results})
-        best = best_rows[0]
-        return {"plan": best["plan"], "headline": best["label"], "explanation": "Round budget exhausted; returning the best tested plan."}
+        return None
 
-    def scripted_loop(self):
-        """Fallback used only when no LLM key is configured: a fixed coarse-to-fine search."""
-        self.emit({"type": "planner", "kind": "scripted", "model": None})
-        ir, ic = self.sc["incident"]["node"]
-        near = [[r, c] for r in range(self.n) for c in range(self.n) if abs(r - ir) + abs(c - ic) <= 2]
-        self.emit({"type": "thought", "text": "No LLM key configured, so this run uses a scripted coarse-to-fine search instead of the agent."})
-        rows = self.evaluate(expand_plans({"sweeps": [
-            {"type": "green_shift", "nodes": near, "deltas": [-16, -8, 8, 16]},
-            {"type": "offset", "nodes": near, "deltas": [-15, 15]}]}, self.n),
-            "Sweep signal splits and offsets within two blocks of the incident")
-        self.show_best(rows)
-        top = rows[0]["plan"][0]
-        deltas = sorted({int(top["delta"] * f) for f in (0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.25, 1.5)} - {0})
-        rows2 = self.evaluate(expand_plans({"sweeps": [{"type": top["type"], "nodes": [top["node"]], "deltas": deltas}]}, self.n),
-                              "Find the smallest change at the best intersection that still works")
-        allrows = sorted(rows + rows2, key=lambda r: r["mean_delay"])
-        target = self.clean["mean_delay"] + 0.15 * (self.base["mean_delay"] - self.clean["mean_delay"])
-        ok = [r for r in allrows if r["mean_delay"] <= target] or allrows[:1]
-        best = min(ok, key=lambda r: r["cost"])
-        return {"plan": best["plan"], "headline": best["label"],
-                "explanation": "Cheapest tested plan that recovers at least 85% of the delay caused by the incident."}
+    def adaptive_loop(self, edges, chain):
+        self.emit({"type": "planner", "kind": "trial" if self.request.exact else "adaptive", "model": None})
+        plans = self.expand(probes(self.request, self.sc, edges, chain))
+        if not plans:
+            return
+        rows = self.evaluate(plans, "Test the requested change" if self.request.exact else
+                             "Compare single-signal changes along the measured queue")
+        finer = self.expand(refine(self.request, rows))
+        if finer:
+            self.show_best(rows)
+            best = rows[0]
+            self.emit({"type": "thought", "text": f"{describe(best['plan'])}: {best['mean_delay']}s average delay. "
+                       "Can a smaller adjustment keep most of that gain?"})
+            self.evaluate(finer, "Retest the two leading approaches in one-second steps")
